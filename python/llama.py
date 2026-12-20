@@ -20,6 +20,8 @@ WIN = sys.platform == "win32"
 EXE = ".exe" if WIN else ""
 PID_FILE = config.USER / "llama.pid"
 
+COMPUTE_LOCK = threading.Lock()
+
 STRIP_ENV = {
     "LLAMA_API_KEY",
     "LLAMA_ARG_API_KEY",
@@ -29,7 +31,6 @@ STRIP_ENV = {
 
 
 def clean_subprocess_env(base_env=None):
-    """Strip inherited llama.cpp API-key env vars so local llama-server stays unauthenticated."""
     src = os.environ if base_env is None else base_env
     return {k: v for k, v in src.items() if k.upper() not in STRIP_ENV}
 
@@ -134,12 +135,10 @@ def _write_pid(pid):
         pass
 
 
-
 _JOB_HANDLE = None
 
 
 def _attach_kill_on_close_job(pid):
-    """On Windows, bind child process to a Job Object that kills it when parent exits."""
     global _JOB_HANDLE
     if not WIN or not pid:
         return False
@@ -179,7 +178,7 @@ def _attach_kill_on_close_job(pid):
             if not job:
                 return False
             info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            info.BasicLimitInformation.LimitFlags = 0x2000
             ok = kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
             if not ok:
                 kernel32.CloseHandle(job)
@@ -200,7 +199,6 @@ def _attach_kill_on_close_job(pid):
 
 
 def _cleanup_project_llama_orphans(binary_path):
-    """Kill leftover llama-server processes started from this exact binary path."""
     if not binary_path:
         return
     target = str(Path(binary_path).resolve()).lower()
@@ -240,6 +238,7 @@ def _cleanup_project_llama_orphans(binary_path):
                         _kill_pid(pid)
                 except Exception:
                     continue
+
 
 def _clear_pid():
     try:
@@ -290,24 +289,49 @@ def help_text(path, kind):
 
 
 def has_flag(path, kind, flag):
-    """Exact-token match: '--reasoning' must NOT match '--reasoning-format'."""
     return re.search(re.escape(flag) + r"(?![\w-])", help_text(path, kind)) is not None
 
 
 def flash_attn_args(path, kind):
-    """-fa takes different value styles across builds; read its help entry."""
     if not has_flag(path, kind, "-fa") and not has_flag(path, kind, "--flash-attn"):
         return []
+    use_long = has_flag(path, kind, "--flash-attn")
+    flag = "--flash-attn" if use_long else "-fa"
     lines = help_text(path, kind).splitlines()
     for i, line in enumerate(lines):
         if "--flash-attn" in line or re.search(r"(?:^|[,\s])-fa(?:[\s,]|$)", line):
             context = line + " " + (lines[i + 1] if i + 1 < len(lines) else "")
-            if re.search(r"auto(?![\w-])", context):
-                return ["-fa", "auto"]
             if re.search(r"on\s*\|\s*off", context):
-                return ["-fa", "on"]
-            return ["-fa"]
-    return ["-fa"]
+                return [flag, "on"]
+            if re.search(r"auto(?![\w-])", context):
+                return [flag, "on"]
+            return [flag]
+    return [flag, "on"]
+
+
+def build_launch_args(binary, kind, model, mmproj, port, cfg):
+    args = [str(binary)] + (["serve"] if kind == "serve" else [])
+    ngl = cfg.get("ngl")
+    ngl_flag = "--n-gpu-layers" if has_flag(binary, kind, "--n-gpu-layers") else "-ngl"
+    args += ["-m", str(model), "--port", str(port),
+             "--host", "127.0.0.1", "--ctx-size", str(cfg.get("ctx")),
+             ngl_flag, str(ngl)]
+    if mmproj:
+        args += ["-mm", str(mmproj)]
+    if has_flag(binary, kind, "--parallel"):
+        args += ["--parallel", "1"]
+    if has_flag(binary, kind, "--context-shift"):
+        args += ["--context-shift"]
+    if has_flag(binary, kind, "--cache-type-k"):
+        args += ["--cache-type-k", "q8_0"]
+    if has_flag(binary, kind, "--cache-type-v"):
+        args += ["--cache-type-v", "q8_0"]
+    if has_flag(binary, kind, "--reasoning-budget"):
+        args += ["--reasoning-budget", "0"]
+    elif has_flag(binary, kind, "--reasoning"):
+        args += ["--reasoning", "off"]
+    args += flash_attn_args(binary, kind)
+    return args
 
 
 def find_model(cfg):
@@ -395,7 +419,6 @@ class Server:
             _cleanup_stale_pid()
             wanted_port = int(self.cfg.get("llama_port"))
             if _port_open(wanted_port):
-                # Avoid talking to an unrelated or API-key-protected process on the default port.
                 self.port = _find_free_port()
             else:
                 self.port = wanted_port
@@ -420,21 +443,7 @@ class Server:
                 self.last_error = "no chat model found - download LFM3-Omni-2B (Q4_K_M) from the app"
                 return
             mmproj = find_mmproj(self.cfg, model)
-            args = [str(binary)] + (["serve"] if kind == "serve" else [])
-            args += ["-m", str(model), "--port", str(self.port),
-                     "--host", "127.0.0.1", "--ctx-size", str(self.cfg.get("ctx")),
-                     "-ngl", str(self.cfg.get("ngl"))]
-            if mmproj:
-                args += ["-mm", str(mmproj)]
-            if has_flag(binary, kind, "--context-shift"):
-                args += ["--context-shift"]
-            elif has_flag(binary, kind, "--no-context-shift"):
-                pass  # this build keeps context shift on by default
-            if has_flag(binary, kind, "--reasoning-budget"):
-                args += ["--reasoning-budget", "0"]
-            elif has_flag(binary, kind, "--reasoning"):
-                args += ["--reasoning", "off"]
-            args += flash_attn_args(binary, kind)
+            args = build_launch_args(binary, kind, model, mmproj, self.port, self.cfg)
             try:
                 popen_kw = {
                     "cwd": str(binary.parent),
@@ -471,7 +480,6 @@ class Server:
                 self.last_error += "\n" + self._tail_text()
 
     def _drain(self, proc):
-        """Stream labeled child logs to the terminal and keep the last lines for error hints."""
         try:
             for raw in iter(proc.stderr.readline, b""):
                 line = raw.decode(errors="replace").rstrip()
@@ -552,40 +560,44 @@ def get():
 def get_json(url, payload, timeout=180):
     req = urllib.request.Request(
         url, json.dumps(payload).encode(), auth_headers({"Content-Type": "application/json"}))
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
+    with COMPUTE_LOCK:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
 
 
-def stream_llm(url, payload, timeout=300):
+def stream_llm(url, payload, timeout=300, on_open=None):
     req = urllib.request.Request(
         url + "/v1/chat/completions", json.dumps(payload).encode(),
         auth_headers({"Content-Type": "application/json"}))
-    r = urllib.request.urlopen(req, timeout=timeout)
-    try:
-        for raw in r:
-            line = raw.strip()
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                break
-            try:
-                yield json.loads(data)
-            except Exception:
-                continue
-    finally:
-        r.close()
+    with COMPUTE_LOCK:
+        r = urllib.request.urlopen(req, timeout=timeout)
+        if on_open:
+            on_open(r)
+        try:
+            for raw in r:
+                line = raw.strip()
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    break
+                try:
+                    yield json.loads(data)
+                except Exception:
+                    continue
+        finally:
+            r.close()
 
 
 def tts(url, payload, timeout=300):
     req = urllib.request.Request(
         url + "/tts", json.dumps(payload).encode(), auth_headers({"Content-Type": "application/json"}))
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    with COMPUTE_LOCK:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
 
 
 def auth_headers(extra=None):
-    """Attach the user's API key only for external servers."""
     h = dict(extra or {})
     if SRV is not None and not SRV.external():
         return h

@@ -419,5 +419,67 @@ class RegressionFixes(unittest.TestCase):
             config.CFG.data["save_chat"] = old_save
 
 
+    def test_llama_optimized_launch_args(self):
+        import llama
+        old_help = llama.BINARY_HELP.copy()
+        fake = Path("/fake/llama-server")
+        llama.BINARY_HELP[fake] = (
+            "--n-gpu-layers N\n"
+            "--flash-attn [on|off]\n"
+            "--parallel N\n"
+            "--context-shift\n"
+            "--cache-type-k TYPE\n"
+            "--cache-type-v TYPE\n"
+        )
+        try:
+            args = llama.build_launch_args(fake, "direct", Path("/m.gguf"), Path("/mm.gguf"), 8817,
+                                           {"ctx": 8192, "ngl": 99})
+            self.assertIn("--n-gpu-layers", args)
+            self.assertEqual(args[args.index("--n-gpu-layers") + 1], "99")
+            self.assertIn("--flash-attn", args)
+            self.assertEqual(args[args.index("--flash-attn") + 1], "on")
+            self.assertIn("--parallel", args)
+            self.assertEqual(args[args.index("--parallel") + 1], "1")
+            self.assertIn("--context-shift", args)
+            self.assertEqual(args[args.index("--cache-type-k") + 1], "q8_0")
+            self.assertEqual(args[args.index("--cache-type-v") + 1], "q8_0")
+        finally:
+            llama.BINARY_HELP.clear()
+            llama.BINARY_HELP.update(old_help)
+
+    def test_start_maximized_ignores_bounds(self):
+        import app
+        self.assertEqual(
+            app.browser_launch_args("brave", "app", "http://127.0.0.1:8090", maximized=True,
+                                    bounds={"x": 100, "y": 50, "w": 1280, "h": 800}),
+            ["brave", "--app=http://127.0.0.1:8090", "--start-maximized"],
+        )
+
+    def test_normalize_pcm_boosts_quiet_speech(self):
+        import array
+        quiet = array.array("h", [500, -500, 1000, -1000]).tobytes()
+        boosted = voice.normalize_pcm(quiet)
+        out = array.array("h")
+        out.frombytes(boosted)
+        self.assertGreater(max(abs(s) for s in out), 4000)
+        silent = array.array("h", [10, -10, 5, -5]).tobytes()
+        self.assertEqual(voice.normalize_pcm(silent), silent)
+
+    def test_new_defaults(self):
+        self.assertTrue(config.DEFAULTS["wait_for_ai_voice"])
+        self.assertFalse(config.DEFAULTS["voice_input"])
+        self.assertTrue(config.DEFAULTS["window_maximized"])
+        self.assertEqual(config.DEFAULTS["mic_sensitivity"], 45)
+        self.assertEqual(config.DEFAULTS["config_profile"], "optimized")
+
+    def test_device_profiles(self):
+        profs = config.device_profiles()
+        self.assertIn("device", profs)
+        self.assertIn("default", profs)
+        self.assertIn("optimized", profs)
+        self.assertEqual(profs["default"]["ctx"], 4096)
+        self.assertEqual(profs["default"]["ngl"], 0)
+        self.assertGreaterEqual(profs["optimized"]["ctx"], 4096)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

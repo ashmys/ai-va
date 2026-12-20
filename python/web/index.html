@@ -30,14 +30,16 @@
     </div>
     <div class="sfoot">
       <button id="sideDelete" class="btn ghost">Delete all</button>
-      <span class="mini">save off = every run starts a fresh session and nothing is written to disk</span>
     </div>
   </nav>
 
   <div id="app">
     <header id="top">
-      <button id="histBtn" class="ib" title="Toggle chat history" aria-label="Toggle chat history" aria-pressed="true">
+      <button id="histBtn" class="ib" title="Open chat history" aria-label="Open chat history" aria-pressed="false">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>
+      </button>
+      <button type="button" id="muteBtn" class="ib" title="Mute spoken replies" aria-label="Mute spoken replies" aria-pressed="false">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M16 9l5 6M21 9l-5 6"/></svg>
       </button>
       <div class="brand">
         <span id="stDot" class="dot"></span>
@@ -48,7 +50,7 @@
         <button id="newChat" class="ib" title="New chat" aria-label="New chat">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
         </button>
-        <button id="gear" class="ib" title="Toggle settings" aria-label="Toggle settings" aria-pressed="true">
+        <button id="gear" class="ib" title="Open settings" aria-label="Open settings" aria-pressed="false">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg>
         </button>
       </div>
@@ -56,22 +58,16 @@
 
     <main id="thread"></main>
 
-    <div id="aiViz" class="viz" title="assistant voice">
-      <canvas id="aiCanvas"></canvas>
-    </div>
-
     <footer id="dock">
-      <div id="micViz" class="viz" title="your voice">
+      <div id="micViz" class="viz mic-toggle" role="button" tabindex="0" aria-label="Toggle microphone" aria-pressed="false" title="Click to turn microphone on/off">
         <canvas id="micCanvas"></canvas>
       </div>
+      <div id="sttBar" class="stt-bar hidden" aria-live="polite">
+        <span class="stt-dot"></span>
+        <span id="sttText">Listening...</span>
+      </div>
       <form id="composer" autocomplete="off">
-        <button type="button" id="micBtn" class="rb" title="Voice mode: continuous talk" aria-pressed="false">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4"/></svg>
-        </button>
-        <textarea id="input" rows="1" placeholder="Type, or tap the mic and just talk"></textarea>
-        <button type="button" id="muteBtn" class="rb" title="Mute spoken replies" aria-pressed="false">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M16 9l5 6M21 9l-5 6"/></svg>
-        </button>
+        <textarea id="input" rows="1" placeholder="Type, or click the bar above to talk..."></textarea>
         <button type="button" id="stopBtn" class="rb hidden" title="Stop reply and speech" aria-label="Stop">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
         </button>
@@ -82,124 +78,184 @@
     </footer>
   </div>
 
-  <div id="drawer" aria-label="Settings">
+  <div id="drawer" class="hidden" role="dialog" aria-modal="true" aria-label="Settings">
     <div class="dhead">
-      <h2>Settings</h2>
+      <div class="dhead-title">
+        <h2>Settings</h2>
+        <div class="tabs" role="tablist" aria-label="Settings categories">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="general">General</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="voice">Voice &amp; Speech</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="model">Model &amp; System</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="engines">Engines</button>
+        </div>
+      </div>
       <button id="drawerClose" class="ib" title="Close settings" aria-label="Close settings">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
+
     <div class="dbody">
-      <label>Spoken voice
-        <select id="sVoice"><option value="female">female</option><option value="male">male</option></select>
-      </label>
-      <label>Voice accent / locale <span class="mini">keeps pronunciation consistent</span>
-        <select id="sTtsAccent">
-          <option value="auto-us">auto (English US accent)</option>
-          <option value="auto-gb">auto (English UK accent)</option>
-          <option value="en-US">fixed: English (US)</option>
-          <option value="en-GB">fixed: English (UK)</option>
-          <option value="id">fixed: Indonesian</option>
-          <option value="zh">fixed: Chinese</option>
-          <option value="ja">fixed: Japanese</option>
-          <option value="ko">fixed: Korean</option>
-          <option value="es">fixed: Spanish</option>
-          <option value="fr">fixed: French</option>
-          <option value="de">fixed: German</option>
-          <option value="pt">fixed: Portuguese</option>
-          <option value="it">fixed: Italian</option>
-          <option value="ru">fixed: Russian</option>
-          <option value="ar">fixed: Arabic</option>
-          <option value="hi">fixed: Hindi</option>
-          <option value="tr">fixed: Turkish</option>
-          <option value="pl">fixed: Polish</option>
-          <option value="nl">fixed: Dutch</option>
-          <option value="vi">fixed: Vietnamese</option>
-          <option value="th">fixed: Thai</option>
-        </select>
-      </label>
-      <label>TTS mode <span class="mini">full = completed reply, sentence = faster start, off = text only</span>
-        <select id="sTtsMode">
-          <option value="full">full (completed reply)</option>
-          <option value="sentence">sentence (faster first audio)</option>
-          <option value="off">off (fastest, text only)</option>
-        </select>
-      </label>
-      <label>TTS temperature <span class="mini">recommended 0.4</span>
-        <input id="sTtsTemp" type="number" min="0" max="2" step="0.05" value="0.4">
-      </label>
-      <label>TTS repeat penalty <span class="mini">recommended 1.2</span>
-        <input id="sTtsRepeat" type="number" min="0.5" max="2.5" step="0.05" value="1.2">
-      </label>
-      <label>Reply length
-        <select id="sStyle"><option value="short">short</option><option value="normal">normal</option><option value="long">long</option></select>
-      </label>
-      <label>Language
-        <select id="sLang">
-          <option value="auto">auto - detect per message</option>
-          <option value="en">en - English</option><option value="zh">zh - 中文</option>
-          <option value="es">es - Español</option><option value="fr">fr - Français</option>
-          <option value="de">de - Deutsch</option><option value="ja">ja - 日本語</option>
-          <option value="ko">ko - 한국어</option><option value="ru">ru - Русский</option>
-          <option value="pt">pt - Português</option><option value="it">it - Italiano</option>
-          <option value="ar">ar - العربية</option><option value="hi">hi - हिन्दी</option>
-          <option value="tr">tr - Türkçe</option><option value="pl">pl - Polski</option>
-          <option value="nl">nl - Nederlands</option><option value="vi">vi - Tiếng Việt</option>
-          <option value="id">id - Indonesia</option><option value="th">th - ไทย</option>
-        </select>
-      </label>
-      <label>Context size (tokens)
-        <select id="sCtx"><option>2048</option><option>4096</option><option>8192</option><option>16384</option><option value="32768">32768 (32K max)</option></select>
-      </label>
-      <label>GPU layers <span class="mini">0 = CPU only</span>
-        <input id="sNgl" type="number" min="0" max="999" value="0">
-      </label>
-      <div class="checks">
-        <label><input type="checkbox" id="sEcho"> echo cancel</label>
-        <label><input type="checkbox" id="sNoise"> noise suppress</label>
-        <label><input type="checkbox" id="sGain"> auto gain</label>
-      </div>
-      <div class="checks">
-        <label><input type="checkbox" id="sMaximized"> start maximized</label>
-        <label><input type="checkbox" id="sAutoSetup"> auto setup</label>
-      </div>
-      <label>ASR engine <span class="mini">mix LFM3-Omni or Qwen3-ASR</span>
-        <select id="sAsrEngine">
-          <option value="lfm3">LFM3-Omni-2B (built-in)</option>
-          <option value="qwen3_asr">Qwen3-ASR-1.7B-Q4_K_M-GGUF (external URL)</option>
-        </select>
-      </label>
-      <label>Qwen3-ASR server URL <span class="mini">only when ASR = Qwen3-ASR</span>
-        <input id="sAsrUrl" type="text" placeholder="http://127.0.0.1:8818">
-      </label>
-      <label>TTS engine <span class="mini">mix LFM3-Omni or Kokoro</span>
-        <select id="sTtsEngine">
-          <option value="lfm3">LFM3-Omni-2B /tts (built-in)</option>
-          <option value="kokoro">Kokoro /v1/audio/speech</option>
-        </select>
-      </label>
-      <label>Kokoro server URL <span class="mini">only when TTS = Kokoro</span>
-        <input id="sKokoroUrl" type="text" placeholder="http://127.0.0.1:8880">
-      </label>
-      <label>Kokoro voice <span class="mini">e.g. af_heart, am_adam, bf_emma</span>
-        <input id="sKokoroVoice" type="text" placeholder="af_heart">
-      </label>
-      <label>llama.cpp binary <span class="mini">empty = auto</span>
-        <input id="sLlamaServer" type="text" placeholder="C:\path\llama-server.exe or /usr/bin/llama-server">
-      </label>
-      <label>External llama-server URL <span class="mini">empty = start it here</span>
-        <input id="sBaseUrl" type="text" placeholder="http://127.0.0.1:8817">
-      </label>
-      <label>API key <span class="mini">only if that server needs one</span>
-        <input id="sApiKey" type="password" placeholder="Bearer token (optional)">
-      </label>
+      <section class="tab-pane active" data-pane="general" role="tabpanel">
+        <label>Configuration profile <span class="mini">separate from first-run model/dependency auto-setup</span>
+          <div class="profile-seg" role="radiogroup" aria-label="Configuration profile">
+            <button type="button" class="prof-btn" data-profile="default">Default</button>
+            <button type="button" class="prof-btn" data-profile="optimized">Optimized (this device)</button>
+            <button type="button" class="prof-btn" data-profile="manual">Manual</button>
+          </div>
+          <span id="sProfileInfo" class="mini"></span>
+        </label>
+        <label>Reply length
+          <select id="sStyle"><option value="short">short</option><option value="normal">normal</option><option value="long">long</option></select>
+        </label>
+        <label>Language
+          <select id="sLang">
+            <option value="auto">auto - detect per message</option>
+            <option value="en">en - English</option><option value="zh">zh - 中文</option>
+            <option value="es">es - Español</option><option value="fr">fr - Français</option>
+            <option value="de">de - Deutsch</option><option value="ja">ja - 日本語</option>
+            <option value="ko">ko - 한국어</option><option value="ru">ru - Русский</option>
+            <option value="pt">pt - Português</option><option value="it">it - Italiano</option>
+            <option value="ar">ar - العربية</option><option value="hi">hi - हिन्दी</option>
+            <option value="tr">tr - Türkçe</option><option value="pl">pl - Polski</option>
+            <option value="nl">nl - Nederlands</option><option value="vi">vi - Tiếng Việt</option>
+            <option value="id">id - Indonesia</option><option value="th">th - ไทย</option>
+          </select>
+        </label>
+        <div class="checks">
+          <label><input type="checkbox" id="sSaveHistorySetting"> save history on disk</label>
+        </div>
+        <span class="mini">save off = every run starts a fresh session and nothing is written to disk</span>
+        <div class="checks">
+          <label><input type="checkbox" id="sMaximized"> start maximized</label>
+        </div>
+        <div class="setup-sep">
+          <div class="mini">First-run dependency setup (downloads missing llama.cpp / models on launch)</div>
+          <div class="checks">
+            <label><input type="checkbox" id="sAutoSetup"> auto setup dependencies on first open</label>
+          </div>
+        </div>
+      </section>
+
+      <section class="tab-pane" data-pane="voice" role="tabpanel">
+        <label>Microphone sensitivity <span id="sMicSensVal" class="mini">45 / 100 (lower ignores more background noise)</span>
+          <input id="sMicSens" type="range" min="0" max="100" step="1" value="45">
+        </label>
+        <div class="mic-meter-box">
+          <div class="mic-meter-head">
+            <span class="mini">Live mic level</span>
+            <span id="micLevelVal" class="mini">0%</span>
+          </div>
+          <div class="mic-meter">
+            <div id="micLevelFill" class="mic-meter-fill"></div>
+            <div id="micLevelThresh" class="mic-meter-thresh" title="Activation threshold"></div>
+          </div>
+        </div>
+        <label>When sending input while AI is speaking
+          <select id="sWaitAiVoice">
+            <option value="wait">wait for AI voice to finish before sending (default)</option>
+            <option value="interrupt">interrupt AI when finished speaking</option>
+          </select>
+        </label>
+        <label>Spoken voice
+          <select id="sVoice"><option value="female">female</option><option value="male">male</option></select>
+        </label>
+        <label>Voice accent / locale <span class="mini">keeps pronunciation consistent</span>
+          <select id="sTtsAccent">
+            <option value="auto-us">auto (English US accent)</option>
+            <option value="auto-gb">auto (English UK accent)</option>
+            <option value="en-US">fixed: English (US)</option>
+            <option value="en-GB">fixed: English (UK)</option>
+            <option value="id">fixed: Indonesian</option>
+            <option value="zh">fixed: Chinese</option>
+            <option value="ja">fixed: Japanese</option>
+            <option value="ko">fixed: Korean</option>
+            <option value="es">fixed: Spanish</option>
+            <option value="fr">fixed: French</option>
+            <option value="de">fixed: German</option>
+            <option value="pt">fixed: Portuguese</option>
+            <option value="it">fixed: Italian</option>
+            <option value="ru">fixed: Russian</option>
+            <option value="ar">fixed: Arabic</option>
+            <option value="hi">fixed: Hindi</option>
+            <option value="tr">fixed: Turkish</option>
+            <option value="pl">fixed: Polish</option>
+            <option value="nl">fixed: Dutch</option>
+            <option value="vi">fixed: Vietnamese</option>
+            <option value="th">fixed: Thai</option>
+          </select>
+        </label>
+        <label>TTS mode <span class="mini">full = completed reply, sentence = faster start, off = text only</span>
+          <select id="sTtsMode">
+            <option value="full">full (completed reply)</option>
+            <option value="sentence">sentence (faster first audio)</option>
+            <option value="off">off (fastest, text only)</option>
+          </select>
+        </label>
+        <label>TTS temperature <span class="mini">recommended 0.4</span>
+          <input id="sTtsTemp" type="number" min="0" max="2" step="0.05" value="0.4">
+        </label>
+        <label>TTS repeat penalty <span class="mini">recommended 1.2</span>
+          <input id="sTtsRepeat" type="number" min="0.5" max="2.5" step="0.05" value="1.2">
+        </label>
+        <div class="checks">
+          <label><input type="checkbox" id="sEcho"> echo cancel</label>
+          <label><input type="checkbox" id="sNoise"> noise suppress</label>
+          <label><input type="checkbox" id="sGain"> auto gain</label>
+        </div>
+      </section>
+
+      <section class="tab-pane" data-pane="model" role="tabpanel">
+        <label>Context size (tokens)
+          <select id="sCtx"><option>2048</option><option>4096</option><option>8192</option><option>16384</option><option value="32768">32768 (32K max)</option></select>
+        </label>
+        <label>GPU layers <span class="mini">0 = CPU only, 99 = full GPU offload</span>
+          <input id="sNgl" type="number" min="0" max="999" value="99">
+        </label>
+        <label>llama.cpp binary <span class="mini">empty = auto</span>
+          <input id="sLlamaServer" type="text" placeholder="C:\path\llama-server.exe or /usr/bin/llama-server">
+        </label>
+        <label>External llama-server URL <span class="mini">empty = start it here</span>
+          <input id="sBaseUrl" type="text" placeholder="http://127.0.0.1:8817">
+        </label>
+        <label>API key <span class="mini">only if that server needs one</span>
+          <input id="sApiKey" type="password" placeholder="Bearer token (optional)">
+        </label>
+        <div class="mini">llama.cpp runs single-slot optimized: --parallel 1, --flash-attn on, --context-shift, --cache-type-k q8_0, --cache-type-v q8_0</div>
+        <div id="sMetrics" class="metrics"></div>
+      </section>
+
+      <section class="tab-pane" data-pane="engines" role="tabpanel">
+        <label>ASR engine <span class="mini">mix LFM3-Omni or Qwen3-ASR</span>
+          <select id="sAsrEngine">
+            <option value="lfm3">LFM3-Omni-2B (built-in)</option>
+            <option value="qwen3_asr">Qwen3-ASR-1.7B-Q4_K_M-GGUF (external URL)</option>
+          </select>
+        </label>
+        <label>Qwen3-ASR server URL <span class="mini">only when ASR = Qwen3-ASR</span>
+          <input id="sAsrUrl" type="text" placeholder="http://127.0.0.1:8818">
+        </label>
+        <label>TTS engine <span class="mini">mix LFM3-Omni or Kokoro</span>
+          <select id="sTtsEngine">
+            <option value="lfm3">LFM3-Omni-2B /tts (built-in)</option>
+            <option value="kokoro">Kokoro /v1/audio/speech</option>
+          </select>
+        </label>
+        <label>Kokoro server URL <span class="mini">only when TTS = Kokoro</span>
+          <input id="sKokoroUrl" type="text" placeholder="http://127.0.0.1:8880">
+        </label>
+        <label>Kokoro voice <span class="mini">e.g. af_heart, am_adam, bf_emma</span>
+          <input id="sKokoroVoice" type="text" placeholder="af_heart">
+        </label>
+      </section>
+    </div>
+
+    <div class="dfoot">
+      <div id="sStatus" class="mini"></div>
       <div class="row actions">
-        <button id="sSave" class="btn">Save</button>
         <button id="sRestart" class="btn ghost">Restart llama.cpp</button>
         <button id="sAutoSetupBtn" class="btn ghost">Retry auto setup</button>
+        <button id="sSave" class="btn">Save</button>
       </div>
-      <div id="sStatus" class="mini"></div>
-      <div id="sMetrics" class="metrics"></div>
     </div>
   </div>
 </div>

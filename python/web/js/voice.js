@@ -13,6 +13,88 @@ registerProcessor("tap", Tap);
 
 const VIZ = { blocks: [], max: 64 };
 
+function micThresholds(noiseFloor) {
+  const raw = STATE.settings && STATE.settings.mic_sensitivity;
+  const sens = Math.max(0, Math.min(100, (raw === undefined || raw === null) ? 45 : Number(raw)));
+  const s = sens / 100;
+  const openFloor = 0.032 - s * 0.024;
+  const noiseMult = 4.5 - s * 2.0;
+  const open = Math.max(openFloor, (noiseFloor || 0.002) * noiseMult);
+  const close = Math.max(openFloor * 0.55, (noiseFloor || 0.002) * (noiseMult * 0.55));
+  return { open, close, openFloor, sens };
+}
+
+function updateMicMeterUI(level) {
+  const fill = $("micLevelFill");
+  const val = $("micLevelVal");
+  const thresh = $("micLevelThresh");
+  if (!fill && !val && !thresh) return;
+  const pct = Math.max(0, Math.min(100, Math.round(level * 1200)));
+  if (fill) fill.style.width = pct + "%";
+  if (val) val.textContent = pct + "%";
+  if (thresh) {
+    const t = micThresholds(Mic.noiseFloor);
+    const tPct = Math.max(0, Math.min(100, Math.round(t.open * 1200)));
+    thresh.style.left = tPct + "%";
+  }
+}
+
+const MicMeter = {
+  stream: null,
+  ctx: null,
+  analyser: null,
+  data: null,
+  timer: null,
+  active: false,
+
+  async start() {
+    if (this.active) return;
+    if (Mic.active) {
+      this.active = true;
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: STATE.settings.echo_cancel !== false,
+          noiseSuppression: STATE.settings.noise_suppress !== false,
+          autoGainControl: STATE.settings.auto_gain !== false,
+        },
+      });
+      const AC = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new AC();
+      if (this.ctx.state === "suspended") await this.ctx.resume();
+      const src = this.ctx.createMediaStreamSource(this.stream);
+      this.analyser = this.ctx.createAnalyser();
+      this.analyser.fftSize = 512;
+      this.data = new Float32Array(this.analyser.fftSize);
+      src.connect(this.analyser);
+      this.active = true;
+      this.timer = setInterval(() => {
+        if (!this.active) return;
+        if (Mic.active) return;
+        this.analyser.getFloatTimeDomainData(this.data);
+        let s = 0;
+        for (let i = 0; i < this.data.length; i++) s += this.data[i] * this.data[i];
+        updateMicMeterUI(Math.sqrt(s / this.data.length));
+      }, 60);
+    } catch (e) {
+      this.active = false;
+    }
+  },
+
+  stop() {
+    this.active = false;
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    try { this.stream && this.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+    try { this.ctx && this.ctx.close(); } catch (e) {}
+    this.stream = null;
+    this.ctx = null;
+    this.analyser = null;
+  },
+};
+
 const Mic = {
   stream: null,
   ctx: null,
@@ -23,10 +105,9 @@ const Mic = {
   pre: [],
   speech: false,
   above: 0,
-  below: 0,
-  barge: 0,
   silMs: 0,
   totalMs: 0,
+  noiseFloor: 0.002,
   active: false,
 
   async start() {
@@ -61,23 +142,28 @@ const Mic = {
   stop() {
     if (!this.active) return;
     this.active = false;
-    if (this.speech) { this.speech = false; this.flushRaw(); wsSend({ type: "vad", on: false }); }
+    if (this.speech) {
+      this.speech = false;
+      this.flushRaw();
+      wsSend({ type: "vad", on: false });
+    }
     try { this.worklet && this.worklet.disconnect(); } catch (e) {}
     try { this.stream && this.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
     try { this.ctx && this.ctx.close(); } catch (e) {}
     this.ctx = null;
     this.stream = null;
     VIZ.blocks.length = 0;
+    if (typeof setSttBar === "function") setSttBar("");
   },
 
   reset() {
     this.speech = false;
     this.above = 0;
-    this.below = 0;
-    this.barge = 0;
     this.silMs = 0;
     this.totalMs = 0;
+    this.noiseFloor = 0.002;
     this.pre = [];
+    this.pendingSend = null;
   },
 
   feed(chunk) {
@@ -97,21 +183,25 @@ const Mic = {
 
   rms(buf) {
     let s = 0;
-    for (let i = 0; i < buf.length; i += 4) s += buf[i] * buf[i];
-    s /= Math.ceil(buf.length / 4);
-    return Math.sqrt(s);
+    for (let i = 0; i < buf.length; i++) s += buf[i] * buf[i];
+    return Math.sqrt(s / (buf.length || 1));
   },
 
   to16k(buf) {
     if (this.rate === 16000) return buf;
-    const outLen = Math.round(buf.length * 16000 / this.rate);
+    const ratio = this.rate / 16000;
+    const outLen = Math.max(1, Math.floor(buf.length / ratio));
     const out = new Float32Array(outLen);
-    const step = buf.length / outLen;
     for (let i = 0; i < outLen; i++) {
-      const p = i * step;
-      const i0 = Math.floor(p);
-      const i1 = Math.min(i0 + 1, buf.length - 1);
-      out[i] = buf[i0] + (buf[i1] - buf[i0]) * (p - i0);
+      const start = Math.floor(i * ratio);
+      const end = Math.min(buf.length, Math.floor((i + 1) * ratio));
+      let sum = 0;
+      let count = 0;
+      for (let j = start; j < end; j++) {
+        sum += buf[j];
+        count++;
+      }
+      out[i] = count ? sum / count : buf[start] || 0;
     }
     return out;
   },
@@ -127,31 +217,36 @@ const Mic = {
 
   evaluate(block) {
     const level = this.rms(block);
-    VIZ.blocks.push(level);
+    VIZ.blocks.push(Math.min(1, level * 5));
     if (VIZ.blocks.length > VIZ.max) VIZ.blocks.shift();
+    updateMicMeterUI(level);
     const ms = Math.round(0.064 * 1000);
     const pcm = this.i16(this.to16k(block));
 
-    if (STATE.speaking) {
-      if (level > 0.022) this.barge += ms; else this.barge = 0;
-      if (this.barge >= 190) {
-        this.barge = 0;
-        interruptAI();
-        toast("interrupted");
+    if (!this.speech) {
+      if (level < this.noiseFloor * 2.2) {
+        this.noiseFloor = this.noiseFloor * 0.90 + level * 0.10;
+      } else {
+        this.noiseFloor = this.noiseFloor * 0.992 + level * 0.008;
       }
+      this.noiseFloor = Math.max(0.001, Math.min(0.02, this.noiseFloor));
     }
 
-    const OPEN = 0.016, CLOSE = 0.008;
+    const th = micThresholds(this.noiseFloor);
+    const OPEN = th.open;
+    const CLOSE = th.close;
+
     if (!this.speech) {
       if (level > OPEN) {
         this.above += ms;
-        if (this.above >= 130) {
+        // Require ~192ms of sustained energy to reject quick clicks, coughs, and background pops.
+        if (this.above >= 192) {
           this.speech = true;
-          this.below = 0;
           this.silMs = 0;
           this.totalMs = 0;
           this.flushRaw();
           wsSend({ type: "vad", on: true });
+          if (typeof setSttBar === "function") setSttBar("Listening...", "listening");
           const held = this.pre;
           this.pre = [];
           for (const p of held) wsSendBytes(p);
@@ -161,14 +256,17 @@ const Mic = {
       } else {
         this.above = 0;
         this.pre.push(pcm);
-        if (this.pre.length > 8) this.pre.shift();
+        if (this.pre.length > 10) this.pre.shift();
       }
     } else {
       this.raw(pcm);
       this.totalMs += ms;
+      if (typeof setSttBar === "function") {
+        setSttBar("Listening... " + (this.totalMs / 1000).toFixed(1) + "s", "listening");
+      }
       if (level < CLOSE) {
         this.silMs += ms;
-        if (this.silMs >= 900 || this.totalMs >= 22000) this.finish();
+        if (this.silMs >= 850 || this.totalMs >= 24000) this.finish();
       } else {
         this.silMs = 0;
       }
@@ -179,7 +277,7 @@ const Mic = {
     if (!this.pendingSend) this.pendingSend = [];
     this.pendingSend.push(pcm);
     const size = this.pendingSend.reduce((a, b) => a + b.length, 0);
-    if (size >= 8192) {
+    if (size >= 6144) {
       wsSendBytes(this.concat(this.pendingSend));
       this.pendingSend = null;
     }
@@ -206,77 +304,322 @@ const Mic = {
     this.flushRaw();
     wsSend({ type: "vad", on: false });
     this.pre = [];
+    if (typeof setSttBar === "function") setSttBar("Transcribing audio...", "transcribing");
   },
 };
 
+function fmtTime(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(s / 60);
+  return m + ":" + String(s % 60).padStart(2, "0");
+}
+
+function concatBuffers(ctx, a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  const channels = Math.max(a.numberOfChannels, b.numberOfChannels);
+  const rate = a.sampleRate;
+  const out = ctx.createBuffer(channels, a.length + b.length, rate);
+  for (let ch = 0; ch < channels; ch++) {
+    const dst = out.getChannelData(ch);
+    const srcA = a.getChannelData(Math.min(ch, a.numberOfChannels - 1));
+    const srcB = b.getChannelData(Math.min(ch, b.numberOfChannels - 1));
+    dst.set(srcA, 0);
+    dst.set(srcB, a.length);
+  }
+  return out;
+}
+
+function computePeaks(buf, count) {
+  const data = buf.getChannelData(0);
+  const step = Math.max(1, Math.floor(data.length / count));
+  const peaks = new Array(count).fill(0);
+  for (let i = 0; i < count; i++) {
+    const start = i * step;
+    const end = Math.min(data.length, start + step);
+    let max = 0;
+    for (let j = start; j < end; j++) {
+      const v = Math.abs(data[j]);
+      if (v > max) max = v;
+    }
+    peaks[i] = max;
+  }
+  return peaks;
+}
+
 const Speaker = {
   ctx: null,
-  analyser: null,
-  data: null,
-  queue: [],
   node: null,
+  activeEntry: null,
+  entries: new Map(),
   playing: false,
+  startedAt: 0,
+  offset: 0,
 
   ensure() {
     if (!this.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       this.ctx = new AC();
-      this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 128;
-      this.data = new Uint8Array(this.analyser.frequencyBinCount);
-      this.analyser.connect(this.ctx.destination);
     }
     if (this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
     return this.ctx;
   },
 
-  async push(b64) {
+  clearEntries() {
+    this.stopAll();
+    this.entries.clear();
+  },
+
+  attachPlayer(bubble, key) {
+    if (this.entries.has(key)) return this.entries.get(key);
+    const wrap = document.createElement("div");
+    wrap.className = "ai-audio hidden";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ai-audio-btn";
+    btn.title = "Play / Pause";
+    btn.textContent = "▶";
+    const canvas = document.createElement("canvas");
+    canvas.className = "ai-audio-line";
+    canvas.title = "Drag or click to seek";
+    const timeEl = document.createElement("span");
+    timeEl.className = "ai-audio-time";
+    timeEl.textContent = "0:00 / 0:00";
+    wrap.appendChild(btn);
+    wrap.appendChild(canvas);
+    wrap.appendChild(timeEl);
+    const meta = bubble.querySelector(".msg-meta");
+    if (meta) bubble.insertBefore(wrap, meta);
+    else bubble.appendChild(wrap);
+
+    const entry = {
+      key,
+      bubble,
+      wrap,
+      btn,
+      canvas,
+      timeEl,
+      buffer: null,
+      peaks: [],
+      progress: 0,
+      offset: 0,
+      dragging: false,
+    };
+    this.entries.set(key, entry);
+
+    btn.addEventListener("click", () => {
+      if (!entry.buffer) return;
+      if (this.activeEntry === entry && this.playing) {
+        this.pauseCurrent();
+      } else {
+        this.playEntry(entry, entry.offset >= entry.buffer.duration - 0.05 ? 0 : entry.offset);
+      }
+    });
+
+    const seekFromEvent = (ev) => {
+      if (!entry.buffer) return;
+      const rect = canvas.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+      entry.offset = frac * entry.buffer.duration;
+      entry.progress = frac;
+      this.drawEntry(entry);
+      if (this.activeEntry === entry && this.playing) {
+        this.playEntry(entry, entry.offset);
+      }
+    };
+
+    canvas.addEventListener("pointerdown", (ev) => {
+      if (!entry.buffer) return;
+      entry.dragging = true;
+      canvas.setPointerCapture(ev.pointerId);
+      seekFromEvent(ev);
+    });
+    canvas.addEventListener("pointermove", (ev) => {
+      if (!entry.dragging) return;
+      seekFromEvent(ev);
+    });
+    const endDrag = (ev) => {
+      if (!entry.dragging) return;
+      entry.dragging = false;
+      try { canvas.releasePointerCapture(ev.pointerId); } catch (e) {}
+    };
+    canvas.addEventListener("pointerup", endDrag);
+    canvas.addEventListener("pointercancel", endDrag);
+    return entry;
+  },
+
+  async push(b64, bubble, key) {
     if (STATE.muted) return;
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const ctx = this.ensure();
-    let buf;
-    try { buf = await ctx.decodeAudioData(bytes.buffer.slice(0)); }
+    let chunk;
+    try { chunk = await ctx.decodeAudioData(bytes.buffer.slice(0)); }
     catch (e) { console.warn("audio decode failed", e); return; }
-    this.queue.push(buf);
-    if (!this.playing) this.next();
-  },
-
-  next() {
-    if (STATE.muted) { this.queue = []; }
-    const buf = this.queue.shift();
-    if (!buf) {
-      this.playing = false;
-      STATE.speaking = false;
-      refreshStatus();
+    if (!bubble) {
+      this.playStandalone(chunk);
       return;
     }
+    const entry = this.attachPlayer(bubble, key || bubble.dataset.turnId || ("b" + Date.now()));
+    const wasPlayingThis = this.activeEntry === entry && this.playing;
+    let resumeOffset = entry.offset;
+    if (wasPlayingThis) {
+      resumeOffset = Math.min(entry.buffer ? entry.buffer.duration : 0, this.currentTime());
+    }
+    entry.buffer = concatBuffers(ctx, entry.buffer, chunk);
+    entry.peaks = computePeaks(entry.buffer, 80);
+    if (wasPlayingThis) {
+      this.playEntry(entry, resumeOffset);
+    } else if (!this.playing) {
+      this.playEntry(entry, 0);
+    }
+  },
+
+  currentTime() {
+    if (!this.activeEntry || !this.playing || !this.ctx) return this.offset;
+    return Math.min(
+      this.activeEntry.buffer ? this.activeEntry.buffer.duration : 0,
+      this.offset + Math.max(0, this.ctx.currentTime - this.startedAt)
+    );
+  },
+
+  playStandalone(buf) {
+    this.stopAll();
     const ctx = this.ensure();
     const src = ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(this.analyser);
+    src.connect(ctx.destination);
     src.onended = () => {
+      if (this.node !== src) return;
       this.node = null;
-      this.next();
+      this.playing = false;
+      STATE.speaking = false;
+      refreshStatus();
+      if (typeof onAiSpeechFinished === "function") onAiSpeechFinished();
     };
     this.node = src;
     this.playing = true;
     STATE.speaking = true;
     STATE.thinking = false;
     refreshStatus();
-    src.start();
+    src.start(0);
+  },
+
+  playEntry(entry, startOffset) {
+    if (STATE.muted || !entry || !entry.buffer) return;
+    this.stopNodeOnly();
+    for (const other of this.entries.values()) {
+      if (other !== entry && other.wrap) other.wrap.classList.add("hidden");
+    }
+    entry.wrap.classList.remove("hidden");
+    const ctx = this.ensure();
+    const safeOffset = Math.max(0, Math.min(entry.buffer.duration - 0.01, startOffset || 0));
+    const src = ctx.createBufferSource();
+    src.buffer = entry.buffer;
+    src.connect(ctx.destination);
+    this.activeEntry = entry;
+    this.offset = safeOffset;
+    entry.offset = safeOffset;
+    this.startedAt = ctx.currentTime;
+    this.playing = true;
+    STATE.speaking = true;
+    STATE.thinking = false;
+    entry.btn.textContent = "❚❚";
+    this.drawEntry(entry);
+    refreshStatus();
+    src.onended = () => {
+      if (this.node !== src) return;
+      this.node = null;
+      this.playing = false;
+      STATE.speaking = false;
+      entry.offset = entry.buffer.duration;
+      entry.progress = 1;
+      entry.btn.textContent = "▶";
+      this.drawEntry(entry);
+      refreshStatus();
+      if (typeof onAiSpeechFinished === "function") onAiSpeechFinished();
+    };
+    this.node = src;
+    src.start(0, safeOffset);
+  },
+
+  pauseCurrent() {
+    if (!this.activeEntry) return;
+    const t = this.currentTime();
+    this.activeEntry.offset = t;
+    this.offset = t;
+    this.activeEntry.btn.textContent = "▶";
+    this.stopNodeOnly();
+    this.playing = false;
+    STATE.speaking = false;
+    refreshStatus();
+    this.drawEntry(this.activeEntry);
+  },
+
+  stopNodeOnly() {
+    if (this.node) {
+      const n = this.node;
+      this.node = null;
+      n.onended = null;
+      try { n.stop(); } catch (e) {}
+      try { n.disconnect(); } catch (e) {}
+    }
   },
 
   stopAll() {
-    this.queue = [];
-    if (this.node) {
-      try { this.node.stop(); } catch (e) {}
-      try { this.node.disconnect(); } catch (e) {}
-      this.node = null;
+    this.stopNodeOnly();
+    if (this.activeEntry) {
+      this.activeEntry.btn.textContent = "▶";
+      this.drawEntry(this.activeEntry);
     }
     this.playing = false;
     STATE.speaking = false;
+  },
+
+  drawEntry(entry) {
+    if (!entry || !entry.canvas || entry.wrap.classList.contains("hidden")) return;
+    const c = entry.canvas;
+    fitCanvas(c);
+    const ctx = c.getContext("2d");
+    const w = c.width, h = c.height;
+    ctx.clearRect(0, 0, w, h);
+    const mid = h / 2;
+    const dur = entry.buffer ? entry.buffer.duration : 0;
+    const cur = (this.activeEntry === entry && this.playing) ? this.currentTime() : entry.offset;
+    const prog = dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0;
+    entry.progress = prog;
+    if (entry.timeEl) entry.timeEl.textContent = fmtTime(cur) + " / " + fmtTime(dur);
+
+    const peaks = entry.peaks && entry.peaks.length ? entry.peaks : new Array(64).fill(0.08);
+    const n = peaks.length;
+    const gap = Math.max(1.5, w * 0.006);
+    const bw = Math.max(1, (w - gap * (n - 1)) / n);
+    const playX = prog * w;
+
+    for (let i = 0; i < n; i++) {
+      const x = i * (bw + gap);
+      const amp = Math.max(0.08, peaks[i]);
+      const bh = Math.max(2 * (window.devicePixelRatio || 1), amp * h * 0.82);
+      const y = mid - bh / 2;
+      ctx.fillStyle = x <= playX ? "rgba(255,255,255,0.95)" : "rgba(255,255,255,0.24)";
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(x, y, bw, bh, Math.min(bw / 2, 2));
+      else ctx.rect(x, y, bw, bh);
+      ctx.fill();
+    }
+
+    const r = Math.max(3, 4 * (window.devicePixelRatio || 1));
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(Math.max(r, Math.min(w - r, playX)), mid, r, 0, Math.PI * 2);
+    ctx.fill();
+  },
+
+  tick() {
+    if (this.activeEntry && this.playing && !this.activeEntry.dragging) {
+      this.drawEntry(this.activeEntry);
+    }
   },
 };
 
@@ -297,13 +640,12 @@ function fitCanvas(c) {
 }
 
 function drawViz() {
-  const mic = $("micCanvas"), ai = $("aiCanvas");
-  if (mic && ai) {
+  const mic = $("micCanvas");
+  if (mic) {
     fitCanvas(mic);
-    fitCanvas(ai);
-    drawBars(mic, micLevels(), 0.22);
-    drawBars(ai, aiLevels(), 0.0);
+    drawBars(mic, micLevels(), STATE.voiceMode);
   }
+  Speaker.tick();
   requestAnimationFrame(drawViz);
 }
 
@@ -316,17 +658,7 @@ function micLevels() {
   return out;
 }
 
-function aiLevels() {
-  const n = 40;
-  const out = new Array(n).fill(0);
-  if (!Speaker.playing) return out;
-  const d = Speaker.data;
-  Speaker.analyser.getByteFrequencyData(d);
-  for (let i = 0; i < n; i++) out[i] = d[Math.floor(i / n * d.length * 0.75)] / 255;
-  return out;
-}
-
-function drawBars(c, levels, idleFloor) {
+function drawBars(c, levels, active) {
   const ctx = c.getContext("2d");
   const w = c.width, h = c.height;
   ctx.clearRect(0, 0, w, h);
@@ -339,12 +671,14 @@ function drawBars(c, levels, idleFloor) {
   const idle = live === 0;
   for (let i = 0; i < n; i++) {
     const v = levels[i];
-    const a = idle ? 0.05 + 0.03 * Math.sin(Date.now() / 700 + i * 0.55)
-                   : Math.min(1, 0.25 + v * 1.6);
-    const bh = idle ? 2 * (window.devicePixelRatio || 1)
-                    : Math.max(2 * (window.devicePixelRatio || 1), v * h * 0.86);
+    const a = idle
+      ? (active ? 0.22 + 0.1 * Math.sin(Date.now() / 600 + i * 0.45) : 0.08)
+      : Math.min(1, 0.3 + v * 1.4);
+    const bh = idle
+      ? (active ? 3 : 2) * (window.devicePixelRatio || 1)
+      : Math.max(2 * (window.devicePixelRatio || 1), v * h * 0.86);
     const x = i * (bw + gap);
-    ctx.fillStyle = "rgba(255,255,255," + (idle ? a * 0.5 : a) + ")";
+    ctx.fillStyle = "rgba(255,255,255," + a + ")";
     const rr = Math.min(bw / 2, 3);
     ctx.beginPath();
     const y = mid - bh / 2;

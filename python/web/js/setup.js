@@ -37,10 +37,13 @@ async function checkSetup(force) {
   catch (e) { setStatus("server unreachable", "err"); return; }
   if (st.ready) {
     STATE.status = "ok";
+    STATE.modelReady = true;
     if (setupVisible || force) hideSetup();
     refreshStatus();
+    if (typeof onModelReady === "function") onModelReady();
     return;
   }
+  STATE.modelReady = false;
   const depsOk = st.llamacpp && st.llamacpp.ok && st.model && st.model.ok && st.mmproj && st.mmproj.ok;
   if (depsOk && !(st.server && st.server.error)) {
     STATE.status = "checking";
@@ -167,7 +170,9 @@ async function refreshSetupState() {
     if (st.ready) {
       hideSetup();
       STATE.status = "ok";
+      STATE.modelReady = true;
       refreshStatus();
+      if (typeof onModelReady === "function") onModelReady();
       toast("setup complete - you are ready");
     } else if (!setupVisible) {
       renderSetup(st);

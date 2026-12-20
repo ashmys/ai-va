@@ -1,3 +1,4 @@
+import array
 import base64
 import io
 import json
@@ -12,9 +13,6 @@ import wave
 import chat
 import llama
 
-# two tiers for Latin-script languages: distinctive words ("s", weight 2)
-# outweigh common function words ("w", weight 1); accented characters ("a")
-# add small evidence. Anything ambiguous stays English by default.
 LATIN_HINTS = {
     "en": {"s": [], "w": ["the", "you", "and", "is", "what", "how", "hello", "please",
                           "thanks", "this", "that", "with", "have", "are", "can", "would",
@@ -56,7 +54,7 @@ SCRIPTS = [
     ("ko", re.compile(r"[\uac00-\ud7af]")),
     ("ja", re.compile(r"[\u3040-\u30ff]")),
     ("zh", re.compile(r"[\u4e00-\u9fff]")),
-    ("uk", re.compile(r"[\u0400-\u04ff]")),  # checked before ru so і/ї/є decide
+    ("uk", re.compile(r"[\u0400-\u04ff]")),
     ("ru", re.compile(r"[\u0400-\u04ff]")),
     ("ar", re.compile(r"[\u0600-\u06ff]")),
     ("he", re.compile(r"[\u0590-\u05ff]")),
@@ -96,7 +94,6 @@ def detect_lang(text):
         s += min(sum(low.count(c) for c in hints["a"]), 3)
         scores[code] = s
     best = max(scores, key=lambda c: scores[c])
-    # default is English: switch only on a clear signal from another language
     if best != "en" and scores[best] >= 2 and scores[best] > scores.get("en", 0):
         return best
     return "en"
@@ -135,8 +132,6 @@ def split_sentences(text, max_len=240):
     return [s for s in out if s]
 
 
-
-
 CLOSEST_TTS_LANG = {
     "ms": "id",
     "jv": "id",
@@ -165,7 +160,6 @@ CLOSEST_TTS_LANG = {
 
 
 def resolve_tts_lang(detected_lang, cfg):
-    """Map detected reply language + user's tts_accent preference to a supported TTS locale."""
     lang = CLOSEST_TTS_LANG.get(detected_lang, detected_lang)
     accent = str(cfg.get("tts_accent") or "auto-us").strip()
     if accent == "auto-gb":
@@ -174,11 +168,39 @@ def resolve_tts_lang(detected_lang, cfg):
         return "en-US" if lang == "en" else lang
     return accent
 
+
 def clean_transcript(text):
     t = re.sub(r"<\|[^>]*\|>", "", text or "")
     t = re.sub(r"(?m)^\s*(assistant|user|system)\s*[:\-]\s*", "", t, flags=re.I)
     t = re.sub(r"^\s*(assistant|user|system)\s*[\n:]+\s*", "", t, flags=re.I)
     return t.strip()
+
+
+def normalize_pcm(pcm, target_peak=0.75, max_gain=6.0):
+    if not pcm or len(pcm) < 4:
+        return pcm
+    samples = array.array("h")
+    usable = len(pcm) - (len(pcm) % 2)
+    samples.frombytes(pcm[:usable])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    peak = 0
+    for s in samples:
+        a = -s if s < 0 else s
+        if a > peak:
+            peak = a
+    if peak < 180:
+        return pcm
+    desired = int(32767 * target_peak)
+    if peak >= desired:
+        return pcm
+    gain = min(max_gain, desired / float(peak))
+    if gain <= 1.05:
+        return pcm
+    out = array.array("h", (max(-32768, min(32767, int(s * gain))) for s in samples))
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
 
 
 def pcm_to_wav(pcm, rate=16000):
@@ -202,8 +224,6 @@ STYLE_HINT = {
     "long": "as much detail as needed",
 }
 
-
-# browser app-window presence: when the last window closes, app.py shuts down
 CLIENT_LOCK = threading.Lock()
 _ACTIVE = 0
 _CONNECTED_ONCE = False
@@ -253,6 +273,7 @@ class Session:
         self.tts_thread = None
         self.stop_tts = None
         self.tts_resp = None
+        self.llm_resp = None
         self.last_lang = "en"
 
     def send(self, obj):
@@ -275,7 +296,14 @@ class Session:
             self.send({"type": "ready", "history": self.hist.items, "settings": {
                 "voice": self.cfg.get("tts_voice"), "lang": self.cfg.get("lang"),
                 "style": self.cfg.get("style"),
-                "save_chat": bool(self.cfg.get("save_chat"))}})
+                "save_chat": bool(self.cfg.get("save_chat")),
+                "echo_cancel": self.cfg.get("echo_cancel") is not False,
+                "noise_suppress": self.cfg.get("noise_suppress") is not False,
+                "auto_gain": self.cfg.get("auto_gain") is not False,
+                "voice_input": bool(self.cfg.get("voice_input")),
+                "wait_for_ai_voice": self.cfg.get("wait_for_ai_voice") is not False,
+                "mic_sensitivity": int(self.cfg.get("mic_sensitivity") if self.cfg.get("mic_sensitivity") is not None else 45),
+                "config_profile": str(self.cfg.get("config_profile") or "optimized")}})
             self.send_sessions()
             while self.conn.open:
                 try:
@@ -335,10 +363,11 @@ class Session:
                 elif t == "tts_play":
                     play_text = str(data.get("text") or "").strip()
                     play_lang = str(data.get("lang") or "").strip() or None
+                    msg_idx = data.get("index")
                     if play_text:
                         self.interrupt()
                         gen = self.gen
-                        self.tts_thread = threading.Thread(target=self.tts_worker, args=(gen,), daemon=True)
+                        self.tts_thread = threading.Thread(target=self.tts_worker, args=(gen, msg_idx), daemon=True)
                         self.stop_tts = threading.Event()
                         self.tts_thread.start()
                         if not play_lang:
@@ -362,21 +391,68 @@ class Session:
         self.collect = False
         pcm = bytes(self.utter)
         self.utter = bytearray()
-        if len(pcm) < 16000:
+        if len(pcm) < 9600:
+            self.send({"type": "stt_state", "state": "idle"})
             return
-        self.bump()
-        threading.Thread(target=self.turn, args=(None, pcm), daemon=True).start()
+        self.send({"type": "stt_state", "state": "transcribing"})
+        threading.Thread(target=self.transcribe_only, args=(pcm,), daemon=True).start()
+
+    def transcribe_only(self, pcm):
+        try:
+            pcm = normalize_pcm(pcm)
+            wav = pcm_to_wav(pcm)
+            b64 = base64.b64encode(wav).decode()
+            sys_prompt = "Perform ASR." if self.cfg.get("lang") == "auto" \
+                else "Perform ASR in %s." % self.cfg.get("lang")
+            payload = {
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": [
+                        {"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}]}],
+                "temperature": 0, "stream": False}
+            asr_engine = str(self.cfg.get("asr_engine") or "lfm3").lower()
+            asr_base = (str(self.cfg.get("asr_url") or "").strip().rstrip("/")
+                        if asr_engine == "qwen3_asr" else "") or (llama.get().url() if llama.get() else "")
+            try:
+                if asr_engine == "qwen3_asr":
+                    print("[qwen3-asr] POST " + asr_base + "/v1/chat/completions", flush=True)
+                    req = urllib.request.Request(
+                        asr_base + "/v1/chat/completions",
+                        json.dumps(payload).encode(),
+                        llama.auth_headers({"Content-Type": "application/json"}))
+                    with urllib.request.urlopen(req, timeout=300) as r:
+                        d = json.loads(r.read())
+                else:
+                    d = llama.get_json(asr_base + "/v1/chat/completions", payload, 300)
+                text = d["choices"][0]["message"]["content"]
+            except Exception as e:
+                msg = llama.error_text(e)
+                self.send({"type": "stt_state", "state": "idle"})
+                self.send({"type": "error",
+                           "message": "speech recognition failed (%s via %s): %s%s" % (asr_engine, asr_base, msg, api_key_hint(msg))})
+                return
+            text = clean_transcript(text)
+            if not text:
+                self.send({"type": "stt_state", "state": "idle"})
+                return
+            lang = detect_lang(text)
+            self.last_lang = lang
+            self.send({"type": "stt_result", "text": text, "lang": lang})
+        except Exception as e:
+            self.send({"type": "stt_state", "state": "idle"})
+            self.send({"type": "error", "message": str(e)})
 
     def interrupt(self):
         self.bump()
         self.drain_tts()
-        r = self.tts_resp
-        self.tts_resp = None
-        if r:
-            try:
-                r.close()
-            except Exception:
-                pass
+        for attr in ("tts_resp", "llm_resp"):
+            r = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if r:
+                try:
+                    r.close()
+                except Exception:
+                    pass
         self.send({"type": "interrupted"})
 
     def drain_tts(self):
@@ -392,6 +468,7 @@ class Session:
         gen = self.gen
         try:
             if pcm is not None:
+                pcm = normalize_pcm(pcm)
                 wav = pcm_to_wav(pcm)
                 b64 = base64.b64encode(wav).decode()
                 sys_prompt = "Perform ASR." if self.cfg.get("lang") == "auto" \
@@ -406,8 +483,6 @@ class Session:
                 asr_base = (str(self.cfg.get("asr_url") or "").strip().rstrip("/")
                             if asr_engine == "qwen3_asr" else "") or (llama.get().url() if llama.get() else "")
                 try:
-                    if asr_engine == "qwen3_asr":
-                        print("[qwen3-asr] POST " + asr_base + "/v1/chat/completions", flush=True)
                     d = llama.get_json(asr_base + "/v1/chat/completions", payload, 300)
                     text = d["choices"][0]["message"]["content"]
                 except Exception as e:
@@ -426,11 +501,11 @@ class Session:
             self.hist.add("user", text)
             self.turn_seq += 1
             self.send({"type": "turn", "id": self.turn_seq})
-            self.speak_reply(gen)
+            self.speak_reply(gen, self.turn_seq)
         except Exception as e:
             self.send({"type": "error", "message": str(e)})
 
-    def speak_reply(self, gen):
+    def speak_reply(self, gen, turn_id):
         hist = self.hist.messages()
         payload = {"messages": hist, "stream": True, "temperature": 0.4,
                    "top_k": 50, "repeat_penalty": 1.1,
@@ -438,16 +513,18 @@ class Session:
         tts_mode = str(self.cfg.get("tts_mode") or "full").lower()
         buf = ""
         full = ""
+        pending_tts = []
         t0 = time.monotonic()
         tps = None
         comp_tokens = None
         self.tts_thread = None
         self.stop_tts = threading.Event()
-        if tts_mode != "off":
-            self.tts_thread = threading.Thread(target=self.tts_worker, args=(gen,), daemon=True)
-            self.tts_thread.start()
         try:
-            for ev in llama.stream_llm(llama.get().url(), payload):
+            for ev in llama.stream_llm(
+                llama.get().url(),
+                payload,
+                on_open=lambda r: setattr(self, "llm_resp", r),
+            ):
                 if self.stale(gen):
                     return
                 timings = ev.get("timings")
@@ -473,8 +550,9 @@ class Session:
                         s_lang = self.cfg.get("lang")
                         if s_lang == "auto":
                             s_lang = detect_lang(sent)
-                        self.tts_q.put((sent, s_lang))
+                        pending_tts.append((sent, s_lang))
                         buf = ""
+            self.llm_resp = None
             elapsed = max(0.05, time.monotonic() - t0)
             if tps is None:
                 est_tokens = comp_tokens if comp_tokens else max(1.0, len(full) / 3.5)
@@ -484,12 +562,13 @@ class Session:
                 reply_lang = detect_lang(full)
             if not self.stale(gen):
                 if tts_mode == "full" and full.strip():
-                    self.tts_q.put((full.strip(), reply_lang))
+                    pending_tts.append((full.strip(), reply_lang))
                 elif tts_mode == "sentence" and buf.strip():
-                    self.tts_q.put((buf.strip(), reply_lang))
+                    pending_tts.append((buf.strip(), reply_lang))
             self.hist.add("assistant", full)
-            self.send({"type": "done", "id": self.turn_seq, "lang": reply_lang, "tps": round(tps, 1)})
+            self.send({"type": "done", "id": turn_id, "lang": reply_lang, "tps": round(tps, 1)})
         except Exception as e:
+            self.llm_resp = None
             if self.stale(gen):
                 return
             msg = llama.error_text(e)
@@ -501,16 +580,22 @@ class Session:
                 if reply_lang == "auto":
                     reply_lang = detect_lang(full)
                 self.hist.add("assistant", full)
-                self.send({"type": "done", "id": self.turn_seq, "partial": True, "lang": reply_lang, "tps": est_tps})
+                self.send({"type": "done", "id": turn_id, "partial": True, "lang": reply_lang, "tps": est_tps})
                 self.send({"type": "error", "message": "reply stopped early: " + msg + hint})
             else:
                 src = llama.get().url() if llama.get() else ""
                 self.send({"type": "error", "message": "the model failed (%s): %s%s" % (src, msg, hint)})
         finally:
-            if tts_mode != "off":
+            self.llm_resp = None
+            if tts_mode != "off" and pending_tts and not self.stale(gen):
+                self.tts_thread = threading.Thread(
+                    target=self.tts_worker, args=(gen, turn_id), daemon=True)
+                self.tts_thread.start()
+                for item in pending_tts:
+                    self.tts_q.put(item)
                 self.tts_q.put(None)
 
-    def tts_worker(self, gen):
+    def tts_worker(self, gen, msg_id=None):
         while True:
             item = self.tts_q.get()
             if item is None:
@@ -544,18 +629,28 @@ class Session:
                     req = urllib.request.Request(
                         k_base + "/v1/audio/speech", json.dumps(body).encode(),
                         {"Content-Type": "application/json"})
+                    r = urllib.request.urlopen(req, timeout=300)
+                    self.tts_resp = r
+                    wav = r.read()
+                    self.tts_resp = None
                 else:
                     body = {"input": sent, "lang": tts_lang, "voice": self.cfg.get("tts_voice"),
                             "temperature": temp, "repeat_penalty": rep}
                     req = urllib.request.Request(
                         llama.get().url() + "/tts", json.dumps(body).encode(),
                         llama.auth_headers({"Content-Type": "application/json"}))
-                r = urllib.request.urlopen(req, timeout=300)
-                self.tts_resp = r
-                wav = r.read()
-                self.tts_resp = None
+                    with llama.COMPUTE_LOCK:
+                        if self.stale(gen):
+                            continue
+                        r = urllib.request.urlopen(req, timeout=300)
+                        self.tts_resp = r
+                        wav = r.read()
+                        self.tts_resp = None
                 if not self.stale(gen):
-                    self.send({"type": "audio", "data": base64.b64encode(wav).decode()})
+                    msg = {"type": "audio", "data": base64.b64encode(wav).decode()}
+                    if msg_id is not None:
+                        msg["turn_id"] = msg_id
+                    self.send(msg)
             except Exception as e:
                 if not self.stale(gen):
                     msg = llama.error_text(e)

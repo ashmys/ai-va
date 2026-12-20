@@ -68,7 +68,6 @@ def _init_gpu():
 
 
 def detect_gpu():
-    """True when a usable discrete/accelerated GPU is detected (cached)."""
     _init_gpu()
     return _GPU
 
@@ -81,8 +80,6 @@ def gpu_name():
 def gpu_backend():
     _init_gpu()
     return _GPU_BACKEND or "cpu"
-
-
 
 
 def _total_ram_mb():
@@ -120,7 +117,6 @@ def _total_ram_mb():
 
 
 def recommended_ctx():
-    """Pick the largest safe context window (up to LFM3-Omni-2B's 32K max) for system RAM."""
     mb = _total_ram_mb()
     if mb >= 14000:
         return 32768
@@ -130,10 +126,12 @@ def recommended_ctx():
         return 8192
     return 4096
 
+
 DEFAULTS = {
     "port": 8090,
     "auto_open": True,
     "start_maximized": True,
+    "window_maximized": True,
     "window_x": None,
     "window_y": None,
     "window_w": None,
@@ -146,7 +144,6 @@ DEFAULTS = {
     "model": "",
     "mmproj": "",
     "ctx": recommended_ctx(),
-    # use the GPU when one is present; a saved value always wins
     "ngl": 99 if detect_gpu() else 0,
     "tts_voice": "female",
     "tts_accent": "auto-us",
@@ -164,7 +161,50 @@ DEFAULTS = {
     "echo_cancel": True,
     "noise_suppress": True,
     "auto_gain": True,
+    "voice_input": False,
+    "wait_for_ai_voice": True,
+    "mic_sensitivity": 45,
+    "config_profile": "optimized",
 }
+
+
+def device_profiles():
+    has_gpu = detect_gpu()
+    ram_mb = _total_ram_mb()
+    rec_ctx = recommended_ctx()
+    default_profile = {
+        "ctx": 4096,
+        "ngl": 0,
+        "style": "short",
+        "tts_mode": "full",
+        "mic_sensitivity": 45,
+        "wait_for_ai_voice": True,
+        "echo_cancel": True,
+        "noise_suppress": True,
+        "auto_gain": True,
+    }
+    optimized_profile = {
+        "ctx": rec_ctx,
+        "ngl": 99 if has_gpu else 0,
+        "style": "short",
+        "tts_mode": "sentence" if has_gpu else "full",
+        "mic_sensitivity": 45,
+        "wait_for_ai_voice": True,
+        "echo_cancel": True,
+        "noise_suppress": True,
+        "auto_gain": True,
+    }
+    return {
+        "device": {
+            "gpu": has_gpu,
+            "gpu_name": gpu_name(),
+            "gpu_backend": gpu_backend(),
+            "ram_mb": ram_mb,
+            "recommended_ctx": rec_ctx,
+        },
+        "default": default_profile,
+        "optimized": optimized_profile,
+    }
 
 
 class Config:

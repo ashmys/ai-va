@@ -1,5 +1,8 @@
-let statusTimer = null;
 "use strict";
+
+let statusTimer = null;
+let deviceProfiles = null;
+let currentProfile = "optimized";
 
 const LANGS = ["en", "zh", "es", "fr", "de", "ja", "ko", "ru", "pt", "it", "ar",
   "hi", "tr", "pl", "nl", "vi", "id", "th"];
@@ -10,10 +13,87 @@ function setDrawerOpen(open) {
   $("gear").setAttribute("aria-pressed", String(open));
   if (open) {
     if (!statusTimer) statusTimer = setInterval(refreshMetrics, 3000);
-  } else if (statusTimer) {
-    clearInterval(statusTimer);
-    statusTimer = null;
+    MicMeter.start();
+    updateMicMeterUI(0);
+  } else {
+    if (statusTimer) {
+      clearInterval(statusTimer);
+      statusTimer = null;
+    }
+    MicMeter.stop();
   }
+}
+
+function bindSettingsTabs() {
+  const btns = document.querySelectorAll("#drawer .tab-btn");
+  const panes = document.querySelectorAll("#drawer .tab-pane");
+  btns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.tab;
+      btns.forEach((b) => {
+        const active = b.dataset.tab === target;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      panes.forEach((p) => {
+        p.classList.toggle("active", p.dataset.pane === target);
+      });
+    });
+  });
+}
+
+function setProfileUI(profile) {
+  currentProfile = profile || "manual";
+  document.querySelectorAll("#drawer .prof-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.profile === currentProfile);
+  });
+  const info = $("sProfileInfo");
+  if (!info || !deviceProfiles) return;
+  const d = deviceProfiles.device || {};
+  const ramGb = d.ram_mb ? (d.ram_mb / 1024).toFixed(1) + " GB RAM" : "RAM unknown";
+  const gpuText = d.gpu ? (d.gpu_name || "GPU") + " (" + (d.gpu_backend || "gpu") + ")" : "CPU only";
+  if (currentProfile === "default") {
+    info.textContent = "Default baseline: ctx 4096, ngl 0, TTS full, sensitivity 45";
+  } else if (currentProfile === "optimized") {
+    const opt = deviceProfiles.optimized || {};
+    info.textContent = "Detected: " + gpuText + ", " + ramGb + " -> ctx " + opt.ctx + ", ngl " + opt.ngl + ", TTS " + opt.tts_mode;
+  } else {
+    info.textContent = "Manual configuration active (custom values kept as set below)";
+  }
+}
+
+function applyProfilePreset(profile) {
+  if (!deviceProfiles) {
+    setProfileUI(profile);
+    return;
+  }
+  setProfileUI(profile);
+  if (profile === "manual") return;
+  const preset = deviceProfiles[profile];
+  if (!preset) return;
+  if (preset.ctx !== undefined) $("sCtx").value = String(preset.ctx);
+  if (preset.ngl !== undefined) $("sNgl").value = String(preset.ngl);
+  if (preset.style !== undefined) $("sStyle").value = preset.style;
+  if (preset.tts_mode !== undefined) $("sTtsMode").value = preset.tts_mode;
+  if (preset.mic_sensitivity !== undefined) {
+    $("sMicSens").value = String(preset.mic_sensitivity);
+    STATE.settings.mic_sensitivity = preset.mic_sensitivity;
+    updateMicSensLabel();
+  }
+  if (preset.wait_for_ai_voice !== undefined) {
+    $("sWaitAiVoice").value = preset.wait_for_ai_voice ? "wait" : "interrupt";
+  }
+  if (preset.echo_cancel !== undefined) $("sEcho").checked = !!preset.echo_cancel;
+  if (preset.noise_suppress !== undefined) $("sNoise").checked = !!preset.noise_suppress;
+  if (preset.auto_gain !== undefined) $("sGain").checked = !!preset.auto_gain;
+  updateMicMeterUI(0);
+}
+
+function updateMicSensLabel() {
+  const el = $("sMicSens");
+  const lab = $("sMicSensVal");
+  if (!el || !lab) return;
+  lab.textContent = el.value + " / 100 (lower ignores more background noise)";
 }
 
 function formatStatusMetrics(st) {
@@ -59,8 +139,8 @@ async function refreshMetrics() {
 }
 
 function bindSettings() {
-  setDrawerOpen(window.innerWidth > 900);
-  if (window.innerWidth > 900) loadSettings();
+  setDrawerOpen(false);
+  bindSettingsTabs();
   $("gear").addEventListener("click", () => {
     const open = $("drawer").classList.contains("hidden");
     if (open) openDrawer();
@@ -71,10 +151,39 @@ function bindSettings() {
   $("sRestart").addEventListener("click", restartLlama);
   const autoBtn = $("sAutoSetupBtn");
   if (autoBtn) autoBtn.addEventListener("click", retryAutoSetupFromSettings);
+  const saveCheck = $("sSaveHistorySetting");
+  if (saveCheck) {
+    saveCheck.addEventListener("change", () => {
+      const sideSave = $("sSaveHistory");
+      if (sideSave) sideSave.checked = saveCheck.checked;
+    });
+  }
+  document.querySelectorAll("#drawer .prof-btn").forEach((btn) => {
+    btn.addEventListener("click", () => applyProfilePreset(btn.dataset.profile));
+  });
+  const sens = $("sMicSens");
+  if (sens) {
+    sens.addEventListener("input", () => {
+      STATE.settings.mic_sensitivity = parseInt(sens.value, 10) || 45;
+      updateMicSensLabel();
+      updateMicMeterUI(0);
+      if (currentProfile !== "manual") setProfileUI("manual");
+    });
+  }
+  ["sCtx", "sNgl", "sStyle", "sTtsMode", "sWaitAiVoice", "sEcho", "sNoise", "sGain"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", () => {
+      if (currentProfile !== "manual") setProfileUI("manual");
+    });
+  });
 }
 
 async function loadSettings() {
-  const s = await api("/api/settings");
+  const [s, prof] = await Promise.all([
+    api("/api/settings"),
+    api("/api/device/profiles").catch(() => null),
+  ]);
+  if (prof) deviceProfiles = prof;
   $("sVoice").value = s.tts_voice || "female";
   $("sTtsAccent").value = s.tts_accent || "auto-us";
   $("sAsrEngine").value = s.asr_engine || "lfm3";
@@ -88,7 +197,7 @@ async function loadSettings() {
   $("sStyle").value = s.style || "short";
   $("sLang").value = s.lang || "auto";
   $("sCtx").value = String(s.ctx || 4096);
-  $("sNgl").value = String(s.ngl || 0);
+  $("sNgl").value = String(s.ngl ?? 0);
   $("sLlamaServer").value = s.llama_server || "";
   $("sBaseUrl").value = s.base_url || "";
   $("sApiKey").value = s.api_key || "";
@@ -97,6 +206,14 @@ async function loadSettings() {
   $("sGain").checked = s.auto_gain !== false;
   $("sMaximized").checked = s.start_maximized !== false;
   $("sAutoSetup").checked = s.auto_setup === true;
+  if ($("sSaveHistorySetting")) $("sSaveHistorySetting").checked = s.save_chat !== false;
+  if ($("sWaitAiVoice")) $("sWaitAiVoice").value = s.wait_for_ai_voice !== false ? "wait" : "interrupt";
+  if ($("sMicSens")) {
+    $("sMicSens").value = String(s.mic_sensitivity ?? 45);
+    STATE.settings.mic_sensitivity = s.mic_sensitivity ?? 45;
+    updateMicSensLabel();
+  }
+  setProfileUI(s.config_profile || "optimized");
   const st = await api("/api/status");
   const box = $("sMetrics");
   if (box) box.textContent = formatStatusMetrics(st);
@@ -119,6 +236,7 @@ function closeDrawer() { setDrawerOpen(false); }
 
 async function saveSettings() {
   const patch = {
+    config_profile: currentProfile,
     tts_voice: $("sVoice").value,
     tts_accent: $("sTtsAccent").value,
     asr_engine: $("sAsrEngine").value,
@@ -141,23 +259,33 @@ async function saveSettings() {
     auto_gain: $("sGain").checked,
     start_maximized: $("sMaximized").checked,
     auto_setup: $("sAutoSetup").checked,
+    save_chat: $("sSaveHistorySetting") ? $("sSaveHistorySetting").checked : true,
+    wait_for_ai_voice: $("sWaitAiVoice") ? $("sWaitAiVoice").value === "wait" : true,
+    mic_sensitivity: $("sMicSens") ? (parseInt($("sMicSens").value, 10) || 45) : 45,
   };
-  const oldServer = { ctx: STATE.settings.ctx, ngl: STATE.settings.ngl,
-    llama_server: STATE.settings.llama_server, base_url: STATE.settings.base_url };
+  const oldServer = {
+    ctx: STATE.settings.ctx,
+    ngl: STATE.settings.ngl,
+    llama_server: STATE.settings.llama_server,
+    base_url: STATE.settings.base_url,
+  };
   try { await apiPost("/api/settings", patch); }
   catch (e) { toast("save failed: " + e.message); return; }
   Object.assign(STATE.settings, patch);
   STATE.settings.voice = patch.tts_voice;
-  STATE.settings.lang = patch.lang;
-  STATE.settings.style = patch.style;
+  if ($("sSaveHistory")) $("sSaveHistory").checked = patch.save_chat;
+  wsSend({ type: "set_save", on: patch.save_chat });
   const needsRestart = patch.ctx !== oldServer.ctx || patch.ngl !== oldServer.ngl
     || patch.llama_server !== oldServer.llama_server || patch.base_url !== oldServer.base_url;
-  if (needsRestart) await restartLlama(true);
+  if (needsRestart) {
+    STATE.modelReady = false;
+    refreshStatus();
+    await restartLlama(true);
+  }
   if (STATE.voiceMode) {
     Mic.stop();
     try { await Mic.start(); } catch (e) { toast("microphone restarted with error: " + e.message); }
   }
-  if (window.innerWidth <= 900) closeDrawer();
   toast("settings saved" + (needsRestart ? " - llama.cpp restarted" : ""));
 }
 
@@ -171,6 +299,9 @@ async function restartLlama(silent) {
         const st = await api("/api/status");
         if (st.server.up) {
           clearInterval(tick);
+          STATE.modelReady = true;
+          refreshStatus();
+          if (typeof onModelReady === "function") onModelReady();
           $("sStatus").textContent = "llama.cpp is up";
           if (!silent) toast("llama.cpp restarted");
         } else if (Date.now() - t0 > 120000) {

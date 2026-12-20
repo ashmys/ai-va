@@ -6,6 +6,10 @@ let streamEl = null;
 let streamText = "";
 let msgCount = 0;
 let serverDead = false;
+let pendingQueue = [];
+let turnBubbles = new Map();
+let lastPlayBubble = null;
+let lastPlayKey = null;
 
 function wsOpen() { return chatWs && chatWs.readyState === 1; }
 
@@ -34,15 +38,94 @@ function connectChat() {
   };
 }
 
+function flushPendingQueue() {
+  if (!STATE.modelReady || pendingQueue.length === 0) return;
+  const waitForAi = STATE.settings.wait_for_ai_voice !== false;
+  if (waitForAi && STATE.speaking) return;
+  const next = pendingQueue.shift();
+  const input = $("input");
+  if (input && input.value.trim() === next) {
+    input.value = "";
+    input.style.height = "auto";
+  }
+  setSttBar("");
+  wsSend({ type: "chat", text: next });
+  STATE.thinking = true;
+  refreshStatus();
+}
+
+function onModelReady() {
+  flushPendingQueue();
+}
+
+function onAiSpeechFinished() {
+  flushPendingQueue();
+}
+
+function submitOrQueueInput(text, fromVoice) {
+  const val = (text || "").trim();
+  if (!val || !wsOpen()) return;
+  if (!STATE.modelReady) {
+    pendingQueue.push(val);
+    setSttBar("Waiting for model to load before sending...", "waiting");
+    const input = $("input");
+    if (fromVoice && input) {
+      input.value = val;
+      input.style.height = "auto";
+      input.style.height = Math.min(input.scrollHeight, 132) + "px";
+    }
+    return;
+  }
+  const waitForAi = STATE.settings.wait_for_ai_voice !== false;
+  if (waitForAi && STATE.speaking) {
+    pendingQueue.push(val);
+    setSttBar("Waiting for AI voice to finish before sending...", "waiting");
+    const input = $("input");
+    if (fromVoice && input) {
+      input.value = val;
+      input.style.height = "auto";
+      input.style.height = Math.min(input.scrollHeight, 132) + "px";
+    }
+    return;
+  }
+  if (!waitForAi && (STATE.speaking || STATE.thinking)) {
+    interruptAI();
+  }
+  const input = $("input");
+  if (input) {
+    input.value = "";
+    input.style.height = "auto";
+  }
+  setSttBar("");
+  wsSend({ type: "chat", text: val });
+  STATE.thinking = true;
+  refreshStatus();
+}
+
 function handleMsg(m) {
   const t = m.type;
   if (t === "ready") {
     STATE.settings = m.settings || {};
     renderHistory(m.history || []);
-    if (STATE.status === "setup") return;
-    setStatus("ready", "ok");
+    if (STATE.status !== "setup") refreshStatus();
   } else if (t === "history") {
     renderHistory(m.history || []);
+  } else if (t === "stt_state") {
+    if (m.state === "transcribing") setSttBar("Transcribing audio...", "transcribing");
+    else if (m.state === "idle") setSttBar("");
+  } else if (t === "stt_result") {
+    const text = (m.text || "").trim();
+    if (!text) {
+      setSttBar("");
+      return;
+    }
+    const input = $("input");
+    if (input) {
+      input.value = text;
+      input.style.height = "auto";
+      input.style.height = Math.min(input.scrollHeight, 132) + "px";
+    }
+    submitOrQueueInput(text, true);
   } else if (t === "user") {
     STATE.thinking = false;
     const b = addBubble("user", m.text);
@@ -51,6 +134,10 @@ function handleMsg(m) {
     streamText = "";
     streamEl = addBubble("assistant", "");
     streamEl.classList.add("thinking");
+    if (m.id !== undefined) {
+      streamEl.dataset.turnId = String(m.id);
+      turnBubbles.set(String(m.id), streamEl);
+    }
     STATE.thinking = true;
     refreshStatus();
     scrollBottom();
@@ -78,7 +165,16 @@ function handleMsg(m) {
     STATE.thinking = false;
     refreshStatus();
   } else if (t === "audio") {
-    Speaker.push(m.data);
+    let target = null;
+    let key = null;
+    if (m.turn_id !== undefined && turnBubbles.has(String(m.turn_id))) {
+      target = turnBubbles.get(String(m.turn_id));
+      key = "t" + String(m.turn_id);
+    } else if (lastPlayBubble) {
+      target = lastPlayBubble;
+      key = lastPlayKey || ("b" + target.dataset.idx);
+    }
+    Speaker.push(m.data, target, key);
   } else if (t === "interrupted") {
     if (streamEl) {
       streamEl.classList.remove("thinking");
@@ -93,13 +189,16 @@ function handleMsg(m) {
   } else if (t === "error") {
     if (streamEl) { streamEl.classList.remove("thinking"); streamEl = null; }
     STATE.thinking = false;
-    const b = addBubble("error", m.message || "something went wrong");
+    addBubble("error", m.message || "something went wrong");
     scrollBottom();
   }
 }
 
 function renderSessions(sessions, current, save) {
-  $("sSaveHistory").checked = save;
+  const sideSave = $("sSaveHistory");
+  if (sideSave) sideSave.checked = save;
+  const setSave = $("sSaveHistorySetting");
+  if (setSave) setSave.checked = save;
   const list = $("sideList");
   list.innerHTML = "";
   $("sideEmpty").classList.toggle("hidden", sessions.length > 0);
@@ -127,6 +226,7 @@ function renderSessions(sessions, current, save) {
 
 function setSidebarOpen(open) {
   $("sidebar").classList.toggle("hidden", !open);
+  $("histBtn").classList.toggle("hidden", open);
   $("histBtn").classList.toggle("on", open);
   $("histBtn").setAttribute("aria-pressed", String(open));
   if (open) wsSend({ type: "sessions" });
@@ -139,8 +239,11 @@ function bindSidebar() {
   });
   $("sideClose").addEventListener("click", () => setSidebarOpen(false));
   $("sSaveHistory").addEventListener("change", () => {
-    wsSend({ type: "set_save", on: $("sSaveHistory").checked });
-    toast($("sSaveHistory").checked ? "history will be saved"
+    const on = $("sSaveHistory").checked;
+    const setSave = $("sSaveHistorySetting");
+    if (setSave) setSave.checked = on;
+    wsSend({ type: "set_save", on });
+    toast(on ? "history will be saved"
       : "history off - runs start fresh and nothing is saved");
   });
   $("sideDelete").addEventListener("click", () => {
@@ -176,9 +279,41 @@ function watchHealth() {
       clearTimeout(t);
       if (!r.ok) done();
     } catch (e) { done(); }
-    if (!serverDead) setTimeout(tick, 3000);
+    if (!STATE.modelReady && !serverDead) {
+      try {
+        const st = await api("/api/status");
+        if (st.ready) {
+          STATE.modelReady = true;
+          STATE.status = "ok";
+          refreshStatus();
+          flushPendingQueue();
+        }
+      } catch (e) {}
+    }
+    if (!serverDead) setTimeout(tick, STATE.modelReady ? 3000 : 1500);
   };
   tick();
+}
+
+function ensureMetaRow(bubble) {
+  let meta = bubble.querySelector(".msg-meta");
+  if (!meta) {
+    meta = document.createElement("div");
+    meta.className = "msg-meta";
+    bubble.appendChild(meta);
+  }
+  return meta;
+}
+
+function makeIconBtn(title, svgPath, onClick) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "act-icon";
+  btn.title = title;
+  btn.setAttribute("aria-label", title);
+  btn.innerHTML = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + svgPath + "</svg>";
+  btn.addEventListener("click", onClick);
+  return btn;
 }
 
 function addBubble(role, text) {
@@ -200,48 +335,51 @@ function addBubble(role, text) {
 }
 
 function attachBubbleActions(bubble, role) {
-  const bar = document.createElement("div");
-  bar.className = "msg-actions";
-
-  const copyBtn = document.createElement("button");
-  copyBtn.type = "button";
-  copyBtn.className = "act-btn";
-  copyBtn.textContent = "Copy";
-  copyBtn.addEventListener("click", async () => {
-    const t = bubble.querySelector(".msg-text");
-    const val = t ? t.textContent : "";
-    try {
-      await navigator.clipboard.writeText(val);
-      toast("copied");
-    } catch (e) {
-      toast("copy failed");
+  const meta = ensureMetaRow(bubble);
+  const copyBtn = makeIconBtn(
+    "Copy",
+    '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    async () => {
+      const t = bubble.querySelector(".msg-text");
+      const val = t ? t.textContent : "";
+      try {
+        await navigator.clipboard.writeText(val);
+        toast("copied");
+      } catch (e) {
+        toast("copy failed");
+      }
     }
-  });
-  bar.appendChild(copyBtn);
-
-  const editBtn = document.createElement("button");
-  editBtn.type = "button";
-  editBtn.className = "act-btn";
-  editBtn.textContent = "Edit";
-  editBtn.addEventListener("click", () => startInlineEdit(bubble));
-  bar.appendChild(editBtn);
+  );
+  const editBtn = makeIconBtn(
+    "Edit",
+    '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+    () => startInlineEdit(bubble)
+  );
+  meta.appendChild(copyBtn);
+  meta.appendChild(editBtn);
 
   if (role === "assistant") {
-    const playBtn = document.createElement("button");
-    playBtn.type = "button";
-    playBtn.className = "act-btn";
-    playBtn.textContent = "Play audio";
-    playBtn.addEventListener("click", () => {
-      const t = bubble.querySelector(".msg-text");
-      const val = (t ? t.textContent : "").trim();
-      if (!val) return;
-      Speaker.ensure();
-      wsSend({ type: "tts_play", text: val, lang: bubble.dataset.lang || "" });
-      toast("playing audio...");
-    });
-    bar.appendChild(playBtn);
+    const playBtn = makeIconBtn(
+      "Play audio",
+      '<polygon points="6 4 20 12 6 20 6 4"/>',
+      () => {
+        const t = bubble.querySelector(".msg-text");
+        const val = (t ? t.textContent : "").trim();
+        if (!val) return;
+        Speaker.ensure();
+        lastPlayBubble = bubble;
+        lastPlayKey = bubble.dataset.turnId ? ("t" + bubble.dataset.turnId) : ("b" + bubble.dataset.idx);
+        const existing = Speaker.entries.get(lastPlayKey);
+        if (existing && existing.buffer) {
+          Speaker.playEntry(existing, 0);
+          return;
+        }
+        wsSend({ type: "tts_play", text: val, lang: bubble.dataset.lang || "", index: parseInt(bubble.dataset.idx, 10) });
+        toast("playing audio...");
+      }
+    );
+    meta.appendChild(playBtn);
   }
-  bubble.appendChild(bar);
 }
 
 function startInlineEdit(bubble) {
@@ -290,21 +428,22 @@ function startInlineEdit(bubble) {
 }
 
 function addMetaTags(bubble, labels) {
-  let meta = bubble.querySelector(".msg-meta");
-  if (!meta) {
-    meta = document.createElement("div");
-    meta.className = "msg-meta";
-    bubble.appendChild(meta);
-  }
+  const meta = ensureMetaRow(bubble);
+  const firstIcon = meta.querySelector(".act-icon");
   for (const label of labels) {
     const tag = document.createElement("span");
     tag.className = "tag";
     tag.textContent = label;
-    meta.appendChild(tag);
+    if (firstIcon) meta.insertBefore(tag, firstIcon);
+    else meta.appendChild(tag);
   }
 }
 
 function renderHistory(items) {
+  Speaker.clearEntries();
+  turnBubbles.clear();
+  lastPlayBubble = null;
+  lastPlayKey = null;
   $("thread").innerHTML = "";
   streamEl = null;
   streamText = "";
@@ -331,23 +470,23 @@ function scrollBottom() {
 function sendText() {
   const input = $("input");
   const text = (input.value || "").trim();
-  if (!text || !wsOpen()) return;
-  if (STATE.speaking || STATE.thinking) interruptAI();
-  input.value = "";
-  input.style.height = "auto";
-  wsSend({ type: "chat", text: text });
-  STATE.thinking = true;
-  refreshStatus();
+  submitOrQueueInput(text, false);
+}
+
+function updateMicVizState(on) {
+  const viz = $("micViz");
+  if (!viz) return;
+  viz.classList.toggle("on", on);
+  viz.setAttribute("aria-pressed", String(on));
+  viz.title = on ? "Microphone on - click to turn off" : "Click to turn microphone on";
 }
 
 async function toggleVoice() {
-  const btn = $("micBtn");
   if (STATE.voiceMode) {
     Mic.stop();
     Mic.finish();
     STATE.voiceMode = false;
-    btn.classList.remove("on");
-    btn.setAttribute("aria-pressed", "false");
+    updateMicVizState(false);
     refreshStatus();
     return;
   }
@@ -359,10 +498,9 @@ async function toggleVoice() {
     Speaker.ensure();
     await Mic.start();
     STATE.voiceMode = true;
-    btn.classList.add("on");
-    btn.setAttribute("aria-pressed", "true");
+    updateMicVizState(true);
     refreshStatus();
-    toast("voice mode on - talk naturally, I answer per sentence");
+    toast("microphone on - just talk");
   } catch (e) {
     toast(micErrorText(e), 5200);
   }
@@ -386,9 +524,20 @@ function bindChat() {
     el.style.height = "auto";
     el.style.height = Math.min(el.scrollHeight, 132) + "px";
   });
-  $("micBtn").addEventListener("click", toggleVoice);
+  const micViz = $("micViz");
+  if (micViz) {
+    micViz.addEventListener("click", toggleVoice);
+    micViz.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        toggleVoice();
+      }
+    });
+  }
   const stopBtn = $("stopBtn");
   if (stopBtn) stopBtn.addEventListener("click", () => {
+    pendingQueue = [];
+    setSttBar("");
     interruptAI();
     toast("stopped");
   });
@@ -400,6 +549,10 @@ function bindChat() {
     toast(STATE.muted ? "replies muted" : "replies will be spoken");
   });
   $("newChat").addEventListener("click", () => {
+    pendingQueue = [];
+    setSttBar("");
+    Speaker.clearEntries();
+    turnBubbles.clear();
     interruptAI();
     wsSend({ type: "new" });
     $("thread").innerHTML = "";

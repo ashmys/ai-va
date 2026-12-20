@@ -4,11 +4,13 @@ function $(id) { return document.getElementById(id); }
 
 const STATE = {
   status: "checking",
+  modelReady: false,
   voiceMode: false,
   muted: false,
   speaking: false,
   thinking: false,
   listening: false,
+  sttState: "idle",
   settings: {},
 };
 
@@ -46,11 +48,27 @@ function setStatus(word, cls) {
   $("stDot").className = "dot " + (cls || "");
 }
 
+function setSttBar(text, cls) {
+  const bar = $("sttBar");
+  const label = $("sttText");
+  if (!bar || !label) return;
+  if (!text) {
+    bar.classList.add("hidden");
+    bar.className = "stt-bar hidden";
+    STATE.sttState = "idle";
+    return;
+  }
+  bar.className = "stt-bar" + (cls ? " " + cls : "");
+  label.textContent = text;
+  STATE.sttState = cls || "listening";
+}
+
 function refreshStatus() {
   const stopBtn = $("stopBtn");
   if (stopBtn) stopBtn.classList.toggle("hidden", !(STATE.thinking || STATE.speaking));
   if (STATE.status === "setup") return;
-  if (STATE.speaking) setStatus("speaking - tap the mic or type to interrupt", "speaking");
+  if (!STATE.modelReady) setStatus("loading model...", "thinking");
+  else if (STATE.speaking) setStatus("speaking", "speaking");
   else if (STATE.thinking) setStatus("thinking", "thinking");
   else if (STATE.voiceMode) setStatus("listening - just talk", "listening");
   else setStatus("ready", "ok");

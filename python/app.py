@@ -27,7 +27,6 @@ WIN = sys.platform == "win32"
 
 
 def find_browser_candidates(platform_name=None, which_fn=None, isfile_fn=None, env=None):
-    """Return ordered (executable, mode) pairs: Brave, Firefox, Chrome, Edge."""
     plat = platform_name or sys.platform
     which = which_fn or shutil.which
     isfile = isfile_fn or os.path.isfile
@@ -38,11 +37,7 @@ def find_browser_candidates(platform_name=None, which_fn=None, isfile_fn=None, e
     local_app = environ.get("LOCALAPPDATA", "") if is_win else ""
 
     def _win_paths(*rel_paths):
-        out = []
-        for p in rel_paths:
-            if p:
-                out.append(p)
-        return out
+        return [p for p in rel_paths if p]
 
     if is_win:
         groups = [
@@ -100,6 +95,10 @@ def find_browser_candidates(platform_name=None, which_fn=None, isfile_fn=None, e
 def browser_launch_args(exe, mode, url, maximized=True, bounds=None):
     if mode == "app":
         args = [exe, "--app=" + url]
+        if maximized:
+            # Passing --window-size/--window-position alongside --start-maximized causes Chromium to ignore maximizing.
+            args.append("--start-maximized")
+            return args
         if isinstance(bounds, dict):
             w, h = bounds.get("w"), bounds.get("h")
             x, y = bounds.get("x"), bounds.get("y")
@@ -107,14 +106,45 @@ def browser_launch_args(exe, mode, url, maximized=True, bounds=None):
                 args.append("--window-size=%d,%d" % (w, h))
             if isinstance(x, int) and isinstance(y, int):
                 args.append("--window-position=%d,%d" % (x, y))
-        if maximized:
-            args.append("--start-maximized")
         return args
     return [exe, "--new-window", url]
 
 
+def _win_maximize_app_window(title_substr="AI VA", timeout=10):
+    if not WIN:
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        SW_MAXIMIZE = 3
+        EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        deadline = time.time() + timeout
+        found = []
+
+        def _cb(hwnd, lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if buf.value == title_substr or buf.value.startswith(title_substr + " "):
+                found.append(hwnd)
+                return False
+            return True
+
+        while time.time() < deadline and not found:
+            user32.EnumWindows(EnumWindowsProc(_cb), 0)
+            if found:
+                user32.ShowWindow(found[0], SW_MAXIMIZE)
+                return
+            time.sleep(0.3)
+    except Exception:
+        pass
+
+
 def open_app_window(url):
-    """Open the UI preferring Brave, then Firefox, Chrome, Edge, else system default."""
     maximized = bool(config.CFG.get("start_maximized"))
     bounds = {
         "x": config.CFG.get("window_x"),
@@ -128,6 +158,8 @@ def open_app_window(url):
             subprocess.Popen(cmd,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              creationflags=0x08000000 if WIN else 0)
+            if maximized and WIN:
+                threading.Thread(target=_win_maximize_app_window, daemon=True).start()
             return True
         except Exception:
             continue
@@ -180,6 +212,8 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/settings":
             cfg = config.CFG
             return self.send_json({k: cfg.get(k) for k in config.DEFAULTS})
+        if route == "/api/device/profiles":
+            return self.send_json(config.device_profiles())
         if route == "/api/health":
             return self.send_json({"ok": True})
         if route.startswith("/static/"):
@@ -220,6 +254,8 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/window":
             body = self.read_body()
             patch = {}
+            if isinstance(body.get("window_maximized"), bool):
+                patch["window_maximized"] = body["window_maximized"]
             for k in ("window_x", "window_y", "window_w", "window_h"):
                 v = body.get(k)
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -290,15 +326,13 @@ def shutdown_all(httpd=None):
 
 
 def presence_watchdog(httpd):
-    """Arms after the first app window connects; closes everything when the last one leaves.
-    Closing the terminal kills this process too, and llama-server (same console) with it."""
     while not voice.ever_connected():
         time.sleep(1)
     while True:
         if voice.active_clients() > 0:
             time.sleep(2)
             continue
-        for _ in range(3):  # short grace: covers fast refresh while closing promptly
+        for _ in range(3):
             if voice.active_clients() > 0:
                 break
             time.sleep(1)
