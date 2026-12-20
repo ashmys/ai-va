@@ -64,8 +64,14 @@ function setSttBar(text, cls) {
 }
 
 function refreshStatus() {
-  const stopBtn = $("stopBtn");
-  if (stopBtn) stopBtn.classList.toggle("hidden", !(STATE.thinking || STATE.speaking));
+  const sendBtn = $("send");
+  const busy = !!(STATE.thinking || STATE.speaking);
+  if (sendBtn) {
+    sendBtn.classList.toggle("stop-mode", busy);
+    sendBtn.type = busy ? "button" : "submit";
+    sendBtn.title = busy ? "Stop reply and speech" : "Send";
+    sendBtn.setAttribute("aria-label", busy ? "Stop reply and speech" : "Send");
+  }
   if (STATE.status === "setup") return;
   if (!STATE.modelReady) setStatus("loading model...", "thinking");
   else if (STATE.speaking) setStatus("speaking", "speaking");

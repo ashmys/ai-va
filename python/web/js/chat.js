@@ -10,6 +10,140 @@ let pendingQueue = [];
 let turnBubbles = new Map();
 let lastPlayBubble = null;
 let lastPlayKey = null;
+let tempChatActive = false;
+
+const SessionRowPool = {
+  free: [],
+  acquire() {
+    if (this.free.length) return this.free.pop();
+    const row = document.createElement("div");
+    row.className = "ses";
+    const pr = document.createElement("div");
+    pr.className = "p";
+    const mt = document.createElement("div");
+    mt.className = "m";
+    row.appendChild(pr);
+    row.appendChild(mt);
+    row.addEventListener("click", () => {
+      const sid = row.dataset.sid;
+      if (!sid) return;
+      if (STATE.speaking || STATE.thinking) interruptAI();
+      updateTempChatUI(false);
+      closeJsonlEditor();
+      wsSend({ type: "open_session", id: sid });
+      if (window.innerWidth <= 900) setSidebarOpen(false);
+    });
+    return row;
+  },
+  releaseAll(container) {
+    while (container.firstChild) {
+      const el = container.firstChild;
+      container.removeChild(el);
+      el.className = "ses";
+      el.dataset.sid = "";
+      if (this.free.length < 128) this.free.push(el);
+    }
+  },
+};
+
+const BubblePool = {
+  free: [],
+  acquire(role) {
+    let el = null;
+    if (this.free.length) {
+      el = this.free.pop();
+    } else {
+      el = document.createElement("div");
+      const txt = document.createElement("div");
+      txt.className = "msg-text";
+      el.appendChild(txt);
+    }
+    el.className = "msg " + role;
+    el.removeAttribute("data-idx");
+    el.removeAttribute("data-turn-id");
+    el.removeAttribute("data-lang");
+    const extra = Array.from(el.children).slice(1);
+    for (const c of extra) c.remove();
+    const txt = el.querySelector(".msg-text");
+    if (txt) {
+      txt.className = "msg-text";
+      txt.textContent = "";
+    }
+    return el;
+  },
+  releaseAll(container) {
+    while (container.firstChild) {
+      const el = container.firstChild;
+      container.removeChild(el);
+      if (el.classList.contains("msg") && this.free.length < 160) {
+        const extra = Array.from(el.children).slice(1);
+        for (const c of extra) c.remove();
+        this.free.push(el);
+      }
+    }
+  },
+};
+
+let jsonlOpen = false;
+let jsonlOriginal = "";
+
+function closeJsonlEditor() {
+  jsonlOpen = false;
+  jsonlOriginal = "";
+  const panel = $("jsonlPanel");
+  const btn = $("jsonlBtn");
+  const ed = $("jsonlEditor");
+  if (panel) panel.classList.add("hidden");
+  if (btn) {
+    btn.classList.remove("on");
+    btn.setAttribute("aria-pressed", "false");
+    btn.title = "Edit chat history JSONL";
+  }
+  if (ed) ed.value = "";
+}
+
+function toggleJsonlEditor() {
+  if (!jsonlOpen) {
+    if (!wsOpen()) {
+      toast("not connected");
+      return;
+    }
+    jsonlOpen = true;
+    const panel = $("jsonlPanel");
+    const btn = $("jsonlBtn");
+    const status = $("jsonlStatus");
+    if (panel) panel.classList.remove("hidden");
+    if (btn) {
+      btn.classList.add("on");
+      btn.setAttribute("aria-pressed", "true");
+      btn.title = "Save & close chat history JSONL";
+    }
+    if (status) status.textContent = "Loading session JSONL...";
+    wsSend({ type: "get_session_raw" });
+    return;
+  }
+  const ed = $("jsonlEditor");
+  const current = ed ? ed.value : "";
+  if (current === jsonlOriginal) {
+    closeJsonlEditor();
+    return;
+  }
+  const status = $("jsonlStatus");
+  if (status) status.textContent = "Saving JSONL...";
+  wsSend({ type: "save_session_raw", raw: current });
+}
+
+function resetThreadDom() {
+  Speaker.clearEntries();
+  turnBubbles.clear();
+  lastPlayBubble = null;
+  lastPlayKey = null;
+  BubblePool.releaseAll($("thread"));
+  streamEl = null;
+  streamText = "";
+  msgCount = 0;
+}
+
 
 function wsOpen() { return chatWs && chatWs.readyState === 1; }
 
@@ -102,6 +236,14 @@ function submitOrQueueInput(text, fromVoice) {
   refreshStatus();
 }
 
+function updateTempChatUI(active) {
+  tempChatActive = !!active;
+  const btn = $("tempChat");
+  if (!btn) return;
+  btn.classList.toggle("active", tempChatActive);
+  btn.setAttribute("aria-pressed", String(tempChatActive));
+}
+
 function handleMsg(m) {
   const t = m.type;
   if (t === "ready") {
@@ -109,7 +251,34 @@ function handleMsg(m) {
     renderHistory(m.history || []);
     if (STATE.status !== "setup") refreshStatus();
   } else if (t === "history") {
+    if (typeof m.temp === "boolean") updateTempChatUI(m.temp);
     renderHistory(m.history || []);
+  } else if (t === "history_begin") {
+    if (typeof m.temp === "boolean") updateTempChatUI(m.temp);
+    resetThreadDom();
+  } else if (t === "history_chunk") {
+    const items = m.items || [];
+    for (const it of items) addBubble(it.role === "user" ? "user" : "assistant", it.text || "");
+  } else if (t === "history_end") {
+    scrollBottom();
+  } else if (t === "session_raw") {
+    const ed = $("jsonlEditor");
+    const status = $("jsonlStatus");
+    jsonlOriginal = m.raw || "";
+    if (ed) {
+      ed.value = jsonlOriginal;
+      ed.focus();
+    }
+    if (status) status.textContent = "Editing " + (m.id || "session") + ".jsonl (click edit icon again to save & close, Esc to cancel)";
+  } else if (t === "session_raw_saved") {
+    if (m.ok) {
+      closeJsonlEditor();
+      toast("chat history JSONL saved");
+    } else {
+      const status = $("jsonlStatus");
+      if (status) status.textContent = "Error: " + (m.error || "invalid JSONL");
+      toast("invalid JSONL: " + (m.error || "check format"), 4500);
+    }
   } else if (t === "stt_state") {
     if (m.state === "transcribing") setSttBar("Transcribing audio...", "transcribing");
     else if (m.state === "idle") setSttBar("");
@@ -185,6 +354,7 @@ function handleMsg(m) {
     STATE.speaking = false;
     refreshStatus();
   } else if (t === "sessions") {
+    if (typeof m.temp === "boolean") updateTempChatUI(m.temp);
     renderSessions(m.sessions || [], m.current, m.save !== false);
   } else if (t === "error") {
     if (streamEl) { streamEl.classList.remove("thinking"); streamEl = null; }
@@ -195,61 +365,38 @@ function handleMsg(m) {
 }
 
 function renderSessions(sessions, current, save) {
-  const sideSave = $("sSaveHistory");
-  if (sideSave) sideSave.checked = save;
   const setSave = $("sSaveHistorySetting");
   if (setSave) setSave.checked = save;
   const list = $("sideList");
-  list.innerHTML = "";
+  SessionRowPool.releaseAll(list);
   $("sideEmpty").classList.toggle("hidden", sessions.length > 0);
   for (const s of sessions) {
-    const row = document.createElement("div");
-    row.className = "ses" + (s.id === current ? " cur" : "");
-    const p = document.createElement("div");
-    p.className = "p";
-    p.textContent = s.preview || "(empty)";
-    row.appendChild(p);
-    const m = document.createElement("div");
-    m.className = "m";
+    const row = SessionRowPool.acquire();
+    row.dataset.sid = s.id || "";
+    row.className = "ses" + (s.id === current && !tempChatActive ? " cur" : "");
+    row.children[0].textContent = s.preview || "(empty)";
     const d = new Date((s.time || 0) * 1000);
-    m.textContent = d.toLocaleDateString() + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    row.children[1].textContent = d.toLocaleDateString() + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
       + " · " + (s.count || 0) + " messages";
-    row.appendChild(m);
-    row.addEventListener("click", () => {
-      if (STATE.speaking || STATE.thinking) interruptAI();
-      wsSend({ type: "open_session", id: s.id });
-      if (window.innerWidth <= 900) setSidebarOpen(false);
-    });
     list.appendChild(row);
   }
 }
 
 function setSidebarOpen(open) {
-  $("sidebar").classList.toggle("hidden", !open);
-  $("histBtn").classList.toggle("hidden", open);
-  $("histBtn").classList.toggle("on", open);
-  $("histBtn").setAttribute("aria-pressed", String(open));
+  const sb = $("sidebar");
+  sb.classList.toggle("collapsed", !open);
+  const toggle = $("sideToggle");
+  if (toggle) {
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.title = open ? "Close chat history" : "Open chat history";
+  }
   if (open) wsSend({ type: "sessions" });
 }
 
 function bindSidebar() {
-  setSidebarOpen(window.innerWidth > 900);
-  $("histBtn").addEventListener("click", () => {
-    setSidebarOpen($("sidebar").classList.contains("hidden"));
-  });
-  $("sideClose").addEventListener("click", () => setSidebarOpen(false));
-  $("sSaveHistory").addEventListener("change", () => {
-    const on = $("sSaveHistory").checked;
-    const setSave = $("sSaveHistorySetting");
-    if (setSave) setSave.checked = on;
-    wsSend({ type: "set_save", on });
-    toast(on ? "history will be saved"
-      : "history off - runs start fresh and nothing is saved");
-  });
-  $("sideDelete").addEventListener("click", () => {
-    if (!confirm("Delete all saved chat history? This cannot be undone.")) return;
-    wsSend({ type: "delete_sessions" });
-    toast("all saved sessions deleted");
+  setSidebarOpen(false);
+  $("sideToggle").addEventListener("click", () => {
+    setSidebarOpen($("sidebar").classList.contains("collapsed"));
   });
 }
 
@@ -317,15 +464,12 @@ function makeIconBtn(title, svgPath, onClick) {
 }
 
 function addBubble(role, text) {
-  const div = document.createElement("div");
-  div.className = "msg " + role;
+  const div = BubblePool.acquire(role);
   if (role === "user" || role === "assistant") {
     div.dataset.idx = String(msgCount++);
   }
-  const txt = document.createElement("div");
-  txt.className = "msg-text";
-  txt.textContent = text || "";
-  div.appendChild(txt);
+  const txt = div.querySelector(".msg-text");
+  if (txt) txt.textContent = text || "";
   if (role === "user" || role === "assistant") {
     attachBubbleActions(div, role);
   }
@@ -440,14 +584,7 @@ function addMetaTags(bubble, labels) {
 }
 
 function renderHistory(items) {
-  Speaker.clearEntries();
-  turnBubbles.clear();
-  lastPlayBubble = null;
-  lastPlayKey = null;
-  $("thread").innerHTML = "";
-  streamEl = null;
-  streamText = "";
-  msgCount = 0;
+  resetThreadDom();
   for (const it of items) addBubble(it.role === "user" ? "user" : "assistant", it.text || "");
   scrollBottom();
 }
@@ -514,8 +651,39 @@ function micErrorText(e) {
   return "microphone error: " + (e && e.message || n);
 }
 
+function startNewChat(isTemp) {
+  pendingQueue = [];
+  setSttBar("");
+  closeJsonlEditor();
+  resetThreadDom();
+  interruptAI();
+  updateTempChatUI(isTemp);
+  wsSend({ type: "new", temp: !!isTemp });
+  toast(isTemp ? "temporary chat - not saved to disk" : "new chat");
+}
+
 function bindChat() {
-  $("composer").addEventListener("submit", (ev) => { ev.preventDefault(); sendText(); });
+  $("composer").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    if (STATE.thinking || STATE.speaking) {
+      pendingQueue = [];
+      setSttBar("");
+      interruptAI();
+      toast("stopped");
+      return;
+    }
+    sendText();
+  });
+  const sendBtn = $("send");
+  if (sendBtn) sendBtn.addEventListener("click", (ev) => {
+    if (STATE.thinking || STATE.speaking) {
+      ev.preventDefault();
+      pendingQueue = [];
+      setSttBar("");
+      interruptAI();
+      toast("stopped");
+    }
+  });
   $("input").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); sendText(); }
   });
@@ -534,12 +702,14 @@ function bindChat() {
       }
     });
   }
-  const stopBtn = $("stopBtn");
-  if (stopBtn) stopBtn.addEventListener("click", () => {
-    pendingQueue = [];
-    setSttBar("");
-    interruptAI();
-    toast("stopped");
+  const jsonlBtn = $("jsonlBtn");
+  if (jsonlBtn) jsonlBtn.addEventListener("click", toggleJsonlEditor);
+  const jsonlEditor = $("jsonlEditor");
+  if (jsonlEditor) jsonlEditor.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeJsonlEditor();
+    }
   });
   $("muteBtn").addEventListener("click", () => {
     STATE.muted = !STATE.muted;
@@ -548,16 +718,8 @@ function bindChat() {
     if (STATE.muted) Speaker.stopAll();
     toast(STATE.muted ? "replies muted" : "replies will be spoken");
   });
-  $("newChat").addEventListener("click", () => {
-    pendingQueue = [];
-    setSttBar("");
-    Speaker.clearEntries();
-    turnBubbles.clear();
-    interruptAI();
-    wsSend({ type: "new" });
-    $("thread").innerHTML = "";
-    streamEl = null;
-    toast("new chat");
-  });
+  $("newChat").addEventListener("click", () => startNewChat(false));
+  const tempBtn = $("tempChat");
+  if (tempBtn) tempBtn.addEventListener("click", () => startNewChat(!tempChatActive));
   document.body.addEventListener("pointerdown", () => Speaker.ensure(), { once: true });
 }

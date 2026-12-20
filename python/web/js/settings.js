@@ -9,7 +9,7 @@ const LANGS = ["en", "zh", "es", "fr", "de", "ja", "ko", "ru", "pt", "it", "ar",
 
 function setDrawerOpen(open) {
   $("drawer").classList.toggle("hidden", !open);
-  $("gear").classList.toggle("on", open);
+  $("gear").classList.toggle("active", open);
   $("gear").setAttribute("aria-pressed", String(open));
   if (open) {
     if (!statusTimer) statusTimer = setInterval(refreshMetrics, 3000);
@@ -42,6 +42,12 @@ function bindSettingsTabs() {
   });
 }
 
+function syncDspSubUI() {
+  const on = !!($("sDspEnabled") && $("sDspEnabled").checked);
+  const sub = $("dspSubChecks");
+  if (sub) sub.classList.toggle("disabled", !on);
+}
+
 function setProfileUI(profile) {
   currentProfile = profile || "manual";
   document.querySelectorAll("#drawer .prof-btn").forEach((b) => {
@@ -53,7 +59,7 @@ function setProfileUI(profile) {
   const ramGb = d.ram_mb ? (d.ram_mb / 1024).toFixed(1) + " GB RAM" : "RAM unknown";
   const gpuText = d.gpu ? (d.gpu_name || "GPU") + " (" + (d.gpu_backend || "gpu") + ")" : "CPU only";
   if (currentProfile === "default") {
-    info.textContent = "Default baseline: ctx 4096, ngl 0, TTS full, sensitivity 45";
+    info.textContent = "Default baseline: ctx 4096, ngl 0, TTS full, gate 25%";
   } else if (currentProfile === "optimized") {
     const opt = deviceProfiles.optimized || {};
     info.textContent = "Detected: " + gpuText + ", " + ramGb + " -> ctx " + opt.ctx + ", ngl " + opt.ngl + ", TTS " + opt.tts_mode;
@@ -75,10 +81,9 @@ function applyProfilePreset(profile) {
   if (preset.ngl !== undefined) $("sNgl").value = String(preset.ngl);
   if (preset.style !== undefined) $("sStyle").value = preset.style;
   if (preset.tts_mode !== undefined) $("sTtsMode").value = preset.tts_mode;
-  if (preset.mic_sensitivity !== undefined) {
-    $("sMicSens").value = String(preset.mic_sensitivity);
-    STATE.settings.mic_sensitivity = preset.mic_sensitivity;
-    updateMicSensLabel();
+  if (preset.mic_threshold !== undefined) {
+    STATE.settings.mic_threshold = Number(preset.mic_threshold);
+    updateMicMeterUI(0);
   }
   if (preset.wait_for_ai_voice !== undefined) {
     $("sWaitAiVoice").value = preset.wait_for_ai_voice ? "wait" : "interrupt";
@@ -86,14 +91,54 @@ function applyProfilePreset(profile) {
   if (preset.echo_cancel !== undefined) $("sEcho").checked = !!preset.echo_cancel;
   if (preset.noise_suppress !== undefined) $("sNoise").checked = !!preset.noise_suppress;
   if (preset.auto_gain !== undefined) $("sGain").checked = !!preset.auto_gain;
-  updateMicMeterUI(0);
+  if (preset.dsp_enabled !== undefined && $("sDspEnabled")) $("sDspEnabled").checked = !!preset.dsp_enabled;
+  if (preset.dsp_hpf !== undefined && $("sDspHpf")) $("sDspHpf").checked = !!preset.dsp_hpf;
+  if (preset.dsp_spectral !== undefined && $("sDspSpectral")) $("sDspSpectral").checked = !!preset.dsp_spectral;
+  if (preset.dsp_gate !== undefined && $("sDspGate")) $("sDspGate").checked = !!preset.dsp_gate;
+  syncDspSubUI();
 }
 
-function updateMicSensLabel() {
-  const el = $("sMicSens");
-  const lab = $("sMicSensVal");
-  if (!el || !lab) return;
-  lab.textContent = el.value + " / 100 (lower ignores more background noise)";
+function bindMicThresholdDrag() {
+  const meter = $("micMeter");
+  if (!meter) return;
+  let dragging = false;
+  const setFromEvent = (ev) => {
+    const rect = meter.getBoundingClientRect();
+    const frac = Math.max(0.02, Math.min(0.98, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+    STATE.settings.mic_threshold = Math.round(frac * 100) / 100;
+    updateMicMeterUI(0);
+    if (currentProfile !== "manual") setProfileUI("manual");
+  };
+  meter.addEventListener("pointerdown", (ev) => {
+    dragging = true;
+    meter.setPointerCapture(ev.pointerId);
+    setFromEvent(ev);
+  });
+  meter.addEventListener("pointermove", (ev) => {
+    if (!dragging) return;
+    setFromEvent(ev);
+  });
+  const end = (ev) => {
+    if (!dragging) return;
+    dragging = false;
+    try { meter.releasePointerCapture(ev.pointerId); } catch (e) {}
+  };
+  meter.addEventListener("pointerup", end);
+  meter.addEventListener("pointercancel", end);
+  meter.addEventListener("keydown", (ev) => {
+    const cur = getMicThresholdFraction();
+    if (ev.key === "ArrowLeft" || ev.key === "ArrowDown") {
+      ev.preventDefault();
+      STATE.settings.mic_threshold = Math.max(0.02, Math.round((cur - 0.02) * 100) / 100);
+      updateMicMeterUI(0);
+      if (currentProfile !== "manual") setProfileUI("manual");
+    } else if (ev.key === "ArrowRight" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      STATE.settings.mic_threshold = Math.min(0.98, Math.round((cur + 0.02) * 100) / 100);
+      updateMicMeterUI(0);
+      if (currentProfile !== "manual") setProfileUI("manual");
+    }
+  });
 }
 
 function formatStatusMetrics(st) {
@@ -141,38 +186,33 @@ async function refreshMetrics() {
 function bindSettings() {
   setDrawerOpen(false);
   bindSettingsTabs();
+  bindMicThresholdDrag();
   $("gear").addEventListener("click", () => {
     const open = $("drawer").classList.contains("hidden");
     if (open) openDrawer();
     else closeDrawer();
   });
-  $("drawerClose").addEventListener("click", closeDrawer);
+  const backBtn = $("drawerBack");
+  if (backBtn) backBtn.addEventListener("click", closeDrawer);
   $("sSave").addEventListener("click", saveSettings);
   $("sRestart").addEventListener("click", restartLlama);
-  const autoBtn = $("sAutoSetupBtn");
-  if (autoBtn) autoBtn.addEventListener("click", retryAutoSetupFromSettings);
-  const saveCheck = $("sSaveHistorySetting");
-  if (saveCheck) {
-    saveCheck.addEventListener("change", () => {
-      const sideSave = $("sSaveHistory");
-      if (sideSave) sideSave.checked = saveCheck.checked;
+  const delBtn = $("sDeleteAll");
+  if (delBtn) {
+    delBtn.addEventListener("click", () => {
+      if (!confirm("Delete all saved chat history? This cannot be undone.")) return;
+      wsSend({ type: "delete_sessions" });
+      toast("all saved sessions deleted");
     });
   }
+  const autoBtn = $("sAutoSetupBtn");
+  if (autoBtn) autoBtn.addEventListener("click", retryAutoSetupFromSettings);
   document.querySelectorAll("#drawer .prof-btn").forEach((btn) => {
     btn.addEventListener("click", () => applyProfilePreset(btn.dataset.profile));
   });
-  const sens = $("sMicSens");
-  if (sens) {
-    sens.addEventListener("input", () => {
-      STATE.settings.mic_sensitivity = parseInt(sens.value, 10) || 45;
-      updateMicSensLabel();
-      updateMicMeterUI(0);
-      if (currentProfile !== "manual") setProfileUI("manual");
-    });
-  }
-  ["sCtx", "sNgl", "sStyle", "sTtsMode", "sWaitAiVoice", "sEcho", "sNoise", "sGain"].forEach((id) => {
+  ["sCtx", "sNgl", "sStyle", "sTtsMode", "sWaitAiVoice", "sEcho", "sNoise", "sGain", "sDspEnabled", "sDspHpf", "sDspSpectral", "sDspGate"].forEach((id) => {
     const el = $(id);
     if (el) el.addEventListener("change", () => {
+      if (id === "sDspEnabled") syncDspSubUI();
       if (currentProfile !== "manual") setProfileUI("manual");
     });
   });
@@ -204,15 +244,17 @@ async function loadSettings() {
   $("sEcho").checked = s.echo_cancel !== false;
   $("sNoise").checked = s.noise_suppress !== false;
   $("sGain").checked = s.auto_gain !== false;
+  if ($("sDspEnabled")) $("sDspEnabled").checked = s.dsp_enabled === true;
+  if ($("sDspHpf")) $("sDspHpf").checked = s.dsp_hpf !== false;
+  if ($("sDspSpectral")) $("sDspSpectral").checked = s.dsp_spectral !== false;
+  if ($("sDspGate")) $("sDspGate").checked = s.dsp_gate !== false;
+  syncDspSubUI();
   $("sMaximized").checked = s.start_maximized !== false;
   $("sAutoSetup").checked = s.auto_setup === true;
   if ($("sSaveHistorySetting")) $("sSaveHistorySetting").checked = s.save_chat !== false;
   if ($("sWaitAiVoice")) $("sWaitAiVoice").value = s.wait_for_ai_voice !== false ? "wait" : "interrupt";
-  if ($("sMicSens")) {
-    $("sMicSens").value = String(s.mic_sensitivity ?? 45);
-    STATE.settings.mic_sensitivity = s.mic_sensitivity ?? 45;
-    updateMicSensLabel();
-  }
+  STATE.settings.mic_threshold = (s.mic_threshold === undefined || s.mic_threshold === null) ? 0.25 : Number(s.mic_threshold);
+  updateMicMeterUI(0);
   setProfileUI(s.config_profile || "optimized");
   const st = await api("/api/status");
   const box = $("sMetrics");
@@ -257,11 +299,15 @@ async function saveSettings() {
     echo_cancel: $("sEcho").checked,
     noise_suppress: $("sNoise").checked,
     auto_gain: $("sGain").checked,
+    dsp_enabled: $("sDspEnabled") ? $("sDspEnabled").checked : false,
+    dsp_hpf: $("sDspHpf") ? $("sDspHpf").checked : true,
+    dsp_spectral: $("sDspSpectral") ? $("sDspSpectral").checked : true,
+    dsp_gate: $("sDspGate") ? $("sDspGate").checked : true,
     start_maximized: $("sMaximized").checked,
     auto_setup: $("sAutoSetup").checked,
     save_chat: $("sSaveHistorySetting") ? $("sSaveHistorySetting").checked : true,
     wait_for_ai_voice: $("sWaitAiVoice") ? $("sWaitAiVoice").value === "wait" : true,
-    mic_sensitivity: $("sMicSens") ? (parseInt($("sMicSens").value, 10) || 45) : 45,
+    mic_threshold: getMicThresholdFraction(),
   };
   const oldServer = {
     ctx: STATE.settings.ctx,
@@ -273,7 +319,6 @@ async function saveSettings() {
   catch (e) { toast("save failed: " + e.message); return; }
   Object.assign(STATE.settings, patch);
   STATE.settings.voice = patch.tts_voice;
-  if ($("sSaveHistory")) $("sSaveHistory").checked = patch.save_chat;
   wsSend({ type: "set_save", on: patch.save_chat });
   const needsRestart = patch.ctx !== oldServer.ctx || patch.ngl !== oldServer.ngl
     || patch.llama_server !== oldServer.llama_server || patch.base_url !== oldServer.base_url;

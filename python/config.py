@@ -161,9 +161,13 @@ DEFAULTS = {
     "echo_cancel": True,
     "noise_suppress": True,
     "auto_gain": True,
+    "dsp_enabled": False,
+    "dsp_hpf": True,
+    "dsp_spectral": True,
+    "dsp_gate": True,
     "voice_input": False,
     "wait_for_ai_voice": True,
-    "mic_sensitivity": 45,
+    "mic_threshold": 0.25,
     "config_profile": "optimized",
 }
 
@@ -177,22 +181,30 @@ def device_profiles():
         "ngl": 0,
         "style": "short",
         "tts_mode": "full",
-        "mic_sensitivity": 45,
+        "mic_threshold": 0.25,
         "wait_for_ai_voice": True,
         "echo_cancel": True,
         "noise_suppress": True,
         "auto_gain": True,
+        "dsp_enabled": False,
+        "dsp_hpf": True,
+        "dsp_spectral": True,
+        "dsp_gate": True,
     }
     optimized_profile = {
         "ctx": rec_ctx,
         "ngl": 99 if has_gpu else 0,
         "style": "short",
         "tts_mode": "sentence" if has_gpu else "full",
-        "mic_sensitivity": 45,
+        "mic_threshold": 0.25,
         "wait_for_ai_voice": True,
         "echo_cancel": True,
         "noise_suppress": True,
         "auto_gain": True,
+        "dsp_enabled": False,
+        "dsp_hpf": True,
+        "dsp_spectral": True,
+        "dsp_gate": True,
     }
     return {
         "device": {

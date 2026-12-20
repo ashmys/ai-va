@@ -275,6 +275,7 @@ class Session:
         self.tts_resp = None
         self.llm_resp = None
         self.last_lang = "en"
+        self.temp_chat = False
 
     def send(self, obj):
         try:
@@ -293,17 +294,23 @@ class Session:
     def run(self):
         client_connected()
         try:
-            self.send({"type": "ready", "history": self.hist.items, "settings": {
+            self.send({"type": "ready", "history": [], "settings": {
                 "voice": self.cfg.get("tts_voice"), "lang": self.cfg.get("lang"),
                 "style": self.cfg.get("style"),
                 "save_chat": bool(self.cfg.get("save_chat")),
                 "echo_cancel": self.cfg.get("echo_cancel") is not False,
                 "noise_suppress": self.cfg.get("noise_suppress") is not False,
                 "auto_gain": self.cfg.get("auto_gain") is not False,
+                "dsp_enabled": bool(self.cfg.get("dsp_enabled")),
+                "dsp_hpf": self.cfg.get("dsp_hpf") is not False,
+                "dsp_spectral": self.cfg.get("dsp_spectral") is not False,
+                "dsp_gate": self.cfg.get("dsp_gate") is not False,
                 "voice_input": bool(self.cfg.get("voice_input")),
                 "wait_for_ai_voice": self.cfg.get("wait_for_ai_voice") is not False,
-                "mic_sensitivity": int(self.cfg.get("mic_sensitivity") if self.cfg.get("mic_sensitivity") is not None else 45),
+                "mic_threshold": float(self.cfg.get("mic_threshold") if self.cfg.get("mic_threshold") is not None else 0.25),
                 "config_profile": str(self.cfg.get("config_profile") or "optimized")}})
+            if self.hist.items:
+                self.stream_history()
             self.send_sessions()
             while self.conn.open:
                 try:
@@ -336,15 +343,17 @@ class Session:
                     self.interrupt()
                 elif t == "new":
                     self.bump()
+                    self.temp_chat = bool(data.get("temp"))
                     self.hist.reset()
-                    self.send({"type": "history", "history": []})
+                    self.send({"type": "history", "history": [], "temp": self.temp_chat})
                     self.send_sessions()
                 elif t == "sessions":
                     self.send_sessions()
                 elif t == "open_session":
                     self.bump()
+                    self.temp_chat = False
                     if self.hist.open_session(data.get("id")):
-                        self.send({"type": "history", "history": self.hist.items})
+                        self.stream_history()
                     self.send_sessions()
                 elif t == "delete_sessions":
                     self.bump()
@@ -358,8 +367,19 @@ class Session:
                 elif t == "edit_msg":
                     idx = data.get("index")
                     new_text = str(data.get("text") or "").strip()
-                    if isinstance(idx, int) and new_text and self.hist.edit(idx, new_text):
-                        self.send({"type": "history", "history": self.hist.items})
+                    if isinstance(idx, int) and new_text and self.hist.edit(idx, new_text, persist=not self.temp_chat):
+                        self.stream_history()
+                elif t == "get_session_raw":
+                    self.send({"type": "session_raw", "id": self.hist.sid, "raw": self.hist.read_raw()})
+                elif t == "save_session_raw":
+                    self.bump()
+                    ok, err = self.hist.save_raw(data.get("raw", ""), persist=not self.temp_chat)
+                    if ok:
+                        self.stream_history()
+                        self.send_sessions()
+                        self.send({"type": "session_raw_saved", "ok": True})
+                    else:
+                        self.send({"type": "session_raw_saved", "ok": False, "error": err})
                 elif t == "tts_play":
                     play_text = str(data.get("text") or "").strip()
                     play_lang = str(data.get("lang") or "").strip() or None
@@ -382,8 +402,15 @@ class Session:
             client_disconnected()
             self.bump()
 
+    def stream_history(self, chunk_size=16):
+        self.send({"type": "history_begin", "id": self.hist.sid, "temp": self.temp_chat})
+        items = list(self.hist.items)
+        for i in range(0, len(items), chunk_size):
+            self.send({"type": "history_chunk", "items": items[i:i + chunk_size]})
+        self.send({"type": "history_end", "id": self.hist.sid, "temp": self.temp_chat})
+
     def send_sessions(self):
-        self.send({"type": "sessions", "sessions": chat.list_sessions(),
+        self.send({"type": "sessions", "sessions": chat.list_sessions(), "temp": self.temp_chat,
                    "current": self.hist.sid,
                    "save": bool(self.cfg.get("save_chat"))})
 
@@ -498,7 +525,7 @@ class Session:
             lang = detect_lang(text)
             self.last_lang = lang
             self.send({"type": "user", "text": text, "lang": lang})
-            self.hist.add("user", text)
+            self.hist.add("user", text, persist=not self.temp_chat)
             self.turn_seq += 1
             self.send({"type": "turn", "id": self.turn_seq})
             self.speak_reply(gen, self.turn_seq)
@@ -565,7 +592,7 @@ class Session:
                     pending_tts.append((full.strip(), reply_lang))
                 elif tts_mode == "sentence" and buf.strip():
                     pending_tts.append((buf.strip(), reply_lang))
-            self.hist.add("assistant", full)
+            self.hist.add("assistant", full, persist=not self.temp_chat)
             self.send({"type": "done", "id": turn_id, "lang": reply_lang, "tps": round(tps, 1)})
         except Exception as e:
             self.llm_resp = None
@@ -579,7 +606,7 @@ class Session:
                 reply_lang = self.cfg.get("lang")
                 if reply_lang == "auto":
                     reply_lang = detect_lang(full)
-                self.hist.add("assistant", full)
+                self.hist.add("assistant", full, persist=not self.temp_chat)
                 self.send({"type": "done", "id": turn_id, "partial": True, "lang": reply_lang, "tps": est_tps})
                 self.send({"type": "error", "message": "reply stopped early: " + msg + hint})
             else:

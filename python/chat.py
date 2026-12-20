@@ -20,6 +20,41 @@ LENGTH = {
 }
 
 
+class ObjectPool:
+    def __init__(self, factory, max_size=256):
+        self._factory = factory
+        self._max = max_size
+        self._free = []
+        self._lock = threading.Lock()
+
+    def acquire(self):
+        with self._lock:
+            if self._free:
+                return self._free.pop()
+        return self._factory()
+
+    def release(self, obj):
+        if isinstance(obj, dict):
+            obj.clear()
+        with self._lock:
+            if len(self._free) < self._max:
+                self._free.append(obj)
+
+    def release_all(self, items):
+        if not items:
+            return
+        with self._lock:
+            for obj in items:
+                if isinstance(obj, dict):
+                    obj.clear()
+                if len(self._free) < self._max:
+                    self._free.append(obj)
+
+
+_MSG_POOL = ObjectPool(dict, max_size=512)
+_META_POOL = ObjectPool(dict, max_size=128)
+
+
 def chars_per_token():
     return 2.5
 
@@ -33,25 +68,54 @@ def _safe_name(sid):
     return "".join(c for c in str(sid) if c.isalnum() or c in "-_") or "session"
 
 
+def _scan_session_meta(path):
+    count = 0
+    preview = ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if rec.get("role") in ("user", "assistant") and rec.get("text"):
+                    if not preview:
+                        preview = str(rec["text"])[:72]
+                    count += 1
+    except Exception:
+        return 0, ""
+    return count, preview
+
+
 def list_sessions(limit=60):
-    """Metadata for the history sidebar, newest first. Empty files are skipped."""
     out = []
+    pool_buf = []
     try:
         files = [p for p in config.CHAT_DIR.glob("*.jsonl") if p.is_file()]
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         for p in files[:limit]:
-            items = Store._read(p)
-            if not items:
+            count, preview = _scan_session_meta(p)
+            if count <= 0:
                 continue
-            out.append({"id": p.stem, "time": int(p.stat().st_mtime),
-                        "count": len(items), "preview": items[0]["text"][:72]})
+            entry = _META_POOL.acquire()
+            entry["id"] = p.stem
+            entry["time"] = int(p.stat().st_mtime)
+            entry["count"] = count
+            entry["preview"] = preview
+            pool_buf.append(entry)
+        for e in pool_buf:
+            out.append({"id": e["id"], "time": e["time"], "count": e["count"], "preview": e["preview"]})
     except Exception:
         pass
+    finally:
+        _META_POOL.release_all(pool_buf)
     return out
 
 
 def delete_all():
-    """Remove every saved session from disk."""
     n = 0
     try:
         for p in config.CHAT_DIR.glob("*.jsonl"):
@@ -82,13 +146,11 @@ class Store:
         self.items = []
         config.CHAT_DIR.mkdir(parents=True, exist_ok=True)
         self.path = config.CHAT_DIR / (self.sid + ".jsonl")
-        # always start a fresh session on open; saved sessions stay accessible in history
 
     @staticmethod
-    def _read(path):
-        items = []
+    def _iter_read(path):
         try:
-            with path.open() as f:
+            with path.open("r", encoding="utf-8", errors="replace") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
@@ -98,10 +160,21 @@ class Store:
                     except Exception:
                         continue
                     if rec.get("role") in ("user", "assistant") and rec.get("text"):
-                        items.append({"role": rec["role"], "text": rec["text"]})
+                        obj = _MSG_POOL.acquire()
+                        obj["role"] = rec["role"]
+                        obj["text"] = rec["text"]
+                        yield obj
         except Exception:
-            pass
-        return items
+            return
+
+    @staticmethod
+    def _read(path):
+        return list(Store._iter_read(path))
+
+    def _release_items(self):
+        old = self.items
+        self.items = []
+        _MSG_POOL.release_all(old)
 
     def _load_last(self):
         try:
@@ -111,31 +184,35 @@ class Store:
             newest = max(files, key=lambda p: p.stat().st_mtime)
             if time.time() - newest.stat().st_mtime > 86400:
                 return
+            self._release_items()
             self.sid = newest.stem
             self.path = newest
             self.items = self._read(newest)
         except Exception:
-            self.items = []
+            self._release_items()
 
-    def add(self, role, text):
+    def add(self, role, text, persist=True):
         with self.lock:
-            self.items.append({"role": role, "text": text})
-            if not config.CFG.get("save_chat"):
+            obj = _MSG_POOL.acquire()
+            obj["role"] = role
+            obj["text"] = text
+            self.items.append(obj)
+            if not persist or not config.CFG.get("save_chat"):
                 return
             try:
-                with self.path.open("a") as f:
+                with self.path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps({"t": int(time.time()), "role": role,
                                         "text": text}, ensure_ascii=False) + "\n")
                     f.flush()
             except Exception:
                 pass
 
-    def edit(self, idx, text):
+    def edit(self, idx, text, persist=True):
         with self.lock:
             if idx < 0 or idx >= len(self.items):
                 return False
             self.items[idx]["text"] = text
-            if not config.CFG.get("save_chat"):
+            if not persist or not config.CFG.get("save_chat"):
                 return True
             try:
                 with self.path.open("w", encoding="utf-8") as f:
@@ -147,22 +224,73 @@ class Store:
                 pass
             return True
 
+    def read_raw(self):
+        with self.lock:
+            if self.path.is_file():
+                try:
+                    return self.path.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
+            lines = []
+            now = int(time.time())
+            for it in self.items:
+                lines.append(json.dumps({"t": now, "role": it["role"], "text": it["text"]}, ensure_ascii=False))
+            return ("\n".join(lines) + "\n") if lines else ""
+
+    def save_raw(self, raw_text, persist=True):
+        parsed = []
+        now = int(time.time())
+        raw_lines = (raw_text or "").splitlines()
+        out_lines = []
+        for idx, line in enumerate(raw_lines, 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                rec = json.loads(stripped)
+            except Exception as e:
+                return False, "line %d: invalid JSON (%s)" % (idx, str(e))
+            if not isinstance(rec, dict):
+                return False, "line %d: expected JSON object" % idx
+            role = rec.get("role")
+            text = rec.get("text")
+            if role not in ("user", "assistant"):
+                return False, "line %d: role must be 'user' or 'assistant'" % idx
+            if not isinstance(text, str) or not text.strip():
+                return False, "line %d: text must be a non-empty string" % idx
+            if "t" not in rec:
+                rec["t"] = now
+            obj = _MSG_POOL.acquire()
+            obj["role"] = role
+            obj["text"] = text
+            parsed.append(obj)
+            out_lines.append(json.dumps(rec, ensure_ascii=False))
+        with self.lock:
+            self._release_items()
+            self.items = parsed
+            if persist and config.CFG.get("save_chat"):
+                try:
+                    content = ("\n".join(out_lines) + "\n") if out_lines else ""
+                    self.path.write_text(content, encoding="utf-8")
+                except Exception as e:
+                    return False, str(e)
+        return True, ""
+
     def reset(self):
         with self.lock:
+            self._release_items()
             self.sid = time.strftime("%Y%m%d-%H%M%S")
             self.path = config.CHAT_DIR / (self.sid + ".jsonl")
-            self.items = []
 
     def open_session(self, sid):
-        """Switch the active session to a saved one (for the history sidebar)."""
         with self.lock:
             p = config.CHAT_DIR / (_safe_name(sid) + ".jsonl")
             if not p.is_file():
                 return False
-            items = self._read(p)
+            self._release_items()
             self.sid = p.stem
             self.path = p
-            self.items = items
+            self.items = list(self._iter_read(p))
             return True
 
     def messages(self):

@@ -469,7 +469,7 @@ class RegressionFixes(unittest.TestCase):
         self.assertTrue(config.DEFAULTS["wait_for_ai_voice"])
         self.assertFalse(config.DEFAULTS["voice_input"])
         self.assertTrue(config.DEFAULTS["window_maximized"])
-        self.assertEqual(config.DEFAULTS["mic_sensitivity"], 45)
+        self.assertEqual(config.DEFAULTS["mic_threshold"], 0.25)
         self.assertEqual(config.DEFAULTS["config_profile"], "optimized")
 
     def test_device_profiles(self):
@@ -480,6 +480,72 @@ class RegressionFixes(unittest.TestCase):
         self.assertEqual(profs["default"]["ctx"], 4096)
         self.assertEqual(profs["default"]["ngl"], 0)
         self.assertGreaterEqual(profs["optimized"]["ctx"], 4096)
+
+    def test_chat_store_temp_persist_false(self):
+        import tempfile
+        old_dir = config.CHAT_DIR
+        old_save = config.CFG.data.get("save_chat", True)
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            config.CHAT_DIR = tmp
+            config.CFG.data["save_chat"] = True
+            s = chat.Store()
+            s.add("user", "temp message", persist=False)
+            s.edit(0, "temp edited", persist=False)
+            self.assertEqual(len(list(tmp.glob("*.jsonl"))), 0)
+            self.assertEqual(s.items[0]["text"], "temp edited")
+        finally:
+            config.CHAT_DIR = old_dir
+            config.CFG.data["save_chat"] = old_save
+
+    def test_dsp_js_present(self):
+        dsp_path = ROOT / "python" / "web" / "js" / "dsp.js"
+        self.assertTrue(dsp_path.exists())
+        src = dsp_path.read_text(encoding="utf-8")
+        self.assertIn("makeBiquadHPF", src)
+        self.assertIn("makeSpectralSubtractor", src)
+        self.assertIn("makeAdaptiveGate", src)
+        self.assertNotIn("//", src)
+        self.assertNotIn("/*", src)
+
+    def test_dsp_defaults(self):
+        self.assertFalse(config.DEFAULTS["dsp_enabled"])
+        self.assertTrue(config.DEFAULTS["dsp_hpf"])
+        self.assertTrue(config.DEFAULTS["dsp_spectral"])
+        self.assertTrue(config.DEFAULTS["dsp_gate"])
+
+    def test_store_raw_jsonl_edit(self):
+        import tempfile
+        old_dir = config.CHAT_DIR
+        old_save = config.CFG.data.get("save_chat", True)
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            config.CHAT_DIR = tmp
+            config.CFG.data["save_chat"] = True
+            s = chat.Store()
+            s.add("user", "hi")
+            raw = s.read_raw()
+            self.assertIn('"hi"', raw)
+            bad_ok, bad_err = s.save_raw("{not json")
+            self.assertFalse(bad_ok)
+            self.assertTrue(bad_err)
+            ok, err = s.save_raw('{"role":"user","text":"edited"}\n{"role":"assistant","text":"reply"}\n')
+            self.assertTrue(ok, err)
+            self.assertEqual(len(s.items), 2)
+            self.assertEqual(s.items[0]["text"], "edited")
+            self.assertEqual(s.items[1]["text"], "reply")
+        finally:
+            config.CHAT_DIR = old_dir
+            config.CFG.data["save_chat"] = old_save
+
+    def test_object_pool_reuse(self):
+        pool = chat.ObjectPool(dict, max_size=4)
+        a = pool.acquire()
+        a["role"] = "user"
+        pool.release(a)
+        b = pool.acquire()
+        self.assertIs(a, b)
+        self.assertEqual(b, {})
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

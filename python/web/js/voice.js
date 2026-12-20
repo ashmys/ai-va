@@ -12,31 +12,34 @@ registerProcessor("tap", Tap);
 `;
 
 const VIZ = { blocks: [], max: 64 };
+const METER_MAX_RMS = 0.08;
 
-function micThresholds(noiseFloor) {
-  const raw = STATE.settings && STATE.settings.mic_sensitivity;
-  const sens = Math.max(0, Math.min(100, (raw === undefined || raw === null) ? 45 : Number(raw)));
-  const s = sens / 100;
-  const openFloor = 0.032 - s * 0.024;
-  const noiseMult = 4.5 - s * 2.0;
-  const open = Math.max(openFloor, (noiseFloor || 0.002) * noiseMult);
-  const close = Math.max(openFloor * 0.55, (noiseFloor || 0.002) * (noiseMult * 0.55));
-  return { open, close, openFloor, sens };
+function getMicThresholdFraction() {
+  const raw = STATE.settings && STATE.settings.mic_threshold;
+  const v = (raw === undefined || raw === null || isNaN(Number(raw))) ? 0.25 : Number(raw);
+  return Math.max(0.02, Math.min(0.98, v));
+}
+
+function micThresholds() {
+  const frac = getMicThresholdFraction();
+  const open = Math.max(0.002, frac * METER_MAX_RMS);
+  const close = open * 0.58;
+  return { open, close, frac };
 }
 
 function updateMicMeterUI(level) {
   const fill = $("micLevelFill");
   const val = $("micLevelVal");
   const thresh = $("micLevelThresh");
+  const meter = $("micMeter");
   if (!fill && !val && !thresh) return;
-  const pct = Math.max(0, Math.min(100, Math.round(level * 1200)));
+  const pct = Math.max(0, Math.min(100, Math.round((level / METER_MAX_RMS) * 100)));
+  const th = micThresholds();
+  const gatePct = Math.round(th.frac * 100);
   if (fill) fill.style.width = pct + "%";
-  if (val) val.textContent = pct + "%";
-  if (thresh) {
-    const t = micThresholds(Mic.noiseFloor);
-    const tPct = Math.max(0, Math.min(100, Math.round(t.open * 1200)));
-    thresh.style.left = tPct + "%";
-  }
+  if (val) val.textContent = pct + "% | gate " + gatePct + "%";
+  if (thresh) thresh.style.left = gatePct + "%";
+  if (meter) meter.setAttribute("aria-valuenow", String(gatePct));
 }
 
 const MicMeter = {
@@ -72,8 +75,7 @@ const MicMeter = {
       src.connect(this.analyser);
       this.active = true;
       this.timer = setInterval(() => {
-        if (!this.active) return;
-        if (Mic.active) return;
+        if (!this.active || Mic.active) return;
         this.analyser.getFloatTimeDomainData(this.data);
         let s = 0;
         for (let i = 0; i < this.data.length; i++) s += this.data[i] * this.data[i];
@@ -107,7 +109,6 @@ const Mic = {
   above: 0,
   silMs: 0,
   totalMs: 0,
-  noiseFloor: 0.002,
   active: false,
 
   async start() {
@@ -125,6 +126,7 @@ const Mic = {
     this.ctx = ctx;
     if (ctx.state === "suspended") await ctx.resume();
     this.rate = ctx.sampleRate;
+    if (typeof DSP !== "undefined") DSP.configure(16000);
     const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "text/javascript" }));
     await ctx.audioWorklet.addModule(url);
     URL.revokeObjectURL(url);
@@ -161,9 +163,9 @@ const Mic = {
     this.above = 0;
     this.silMs = 0;
     this.totalMs = 0;
-    this.noiseFloor = 0.002;
     this.pre = [];
     this.pendingSend = null;
+    if (typeof DSP !== "undefined") DSP.reset();
   },
 
   feed(chunk) {
@@ -188,7 +190,7 @@ const Mic = {
   },
 
   to16k(buf) {
-    if (this.rate === 16000) return buf;
+    if (this.rate === 16000) return buf.slice(0);
     const ratio = this.rate / 16000;
     const outLen = Math.max(1, Math.floor(buf.length / ratio));
     const out = new Float32Array(outLen);
@@ -216,30 +218,27 @@ const Mic = {
   },
 
   evaluate(block) {
-    const level = this.rms(block);
-    VIZ.blocks.push(Math.min(1, level * 5));
+    const down = this.to16k(block);
+    const th = micThresholds();
+    const dspOpts = {
+      enabled: STATE.settings.dsp_enabled === true,
+      hpf: STATE.settings.dsp_hpf !== false,
+      spectral: STATE.settings.dsp_spectral !== false,
+      gate: STATE.settings.dsp_gate !== false,
+    };
+    const cleaned = (typeof DSP !== "undefined" && dspOpts.enabled)
+      ? DSP.process(down, th.open, th.close, !this.speech, dspOpts)
+      : down;
+    const level = this.rms(cleaned);
+    VIZ.blocks.push(Math.min(1, level / METER_MAX_RMS));
     if (VIZ.blocks.length > VIZ.max) VIZ.blocks.shift();
     updateMicMeterUI(level);
     const ms = Math.round(0.064 * 1000);
-    const pcm = this.i16(this.to16k(block));
+    const pcm = this.i16(cleaned);
 
     if (!this.speech) {
-      if (level < this.noiseFloor * 2.2) {
-        this.noiseFloor = this.noiseFloor * 0.90 + level * 0.10;
-      } else {
-        this.noiseFloor = this.noiseFloor * 0.992 + level * 0.008;
-      }
-      this.noiseFloor = Math.max(0.001, Math.min(0.02, this.noiseFloor));
-    }
-
-    const th = micThresholds(this.noiseFloor);
-    const OPEN = th.open;
-    const CLOSE = th.close;
-
-    if (!this.speech) {
-      if (level > OPEN) {
+      if (level > th.open) {
         this.above += ms;
-        // Require ~192ms of sustained energy to reject quick clicks, coughs, and background pops.
         if (this.above >= 192) {
           this.speech = true;
           this.silMs = 0;
@@ -264,7 +263,7 @@ const Mic = {
       if (typeof setSttBar === "function") {
         setSttBar("Listening... " + (this.totalMs / 1000).toFixed(1) + "s", "listening");
       }
-      if (level < CLOSE) {
+      if (level < th.close) {
         this.silMs += ms;
         if (this.silMs >= 850 || this.totalMs >= 24000) this.finish();
       } else {
@@ -379,14 +378,17 @@ const Speaker = {
     btn.className = "ai-audio-btn";
     btn.title = "Play / Pause";
     btn.textContent = "▶";
+    const track = document.createElement("div");
+    track.className = "ai-audio-track";
     const canvas = document.createElement("canvas");
     canvas.className = "ai-audio-line";
     canvas.title = "Drag or click to seek";
+    track.appendChild(canvas);
     const timeEl = document.createElement("span");
     timeEl.className = "ai-audio-time";
     timeEl.textContent = "0:00 / 0:00";
     wrap.appendChild(btn);
-    wrap.appendChild(canvas);
+    wrap.appendChild(track);
     wrap.appendChild(timeEl);
     const meta = bubble.querySelector(".msg-meta");
     if (meta) bubble.insertBefore(wrap, meta);
@@ -397,6 +399,7 @@ const Speaker = {
       bubble,
       wrap,
       btn,
+      track,
       canvas,
       timeEl,
       buffer: null,
@@ -418,7 +421,7 @@ const Speaker = {
 
     const seekFromEvent = (ev) => {
       if (!entry.buffer) return;
-      const rect = canvas.getBoundingClientRect();
+      const rect = track.getBoundingClientRect();
       const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
       entry.offset = frac * entry.buffer.duration;
       entry.progress = frac;
@@ -428,23 +431,23 @@ const Speaker = {
       }
     };
 
-    canvas.addEventListener("pointerdown", (ev) => {
+    track.addEventListener("pointerdown", (ev) => {
       if (!entry.buffer) return;
       entry.dragging = true;
-      canvas.setPointerCapture(ev.pointerId);
+      track.setPointerCapture(ev.pointerId);
       seekFromEvent(ev);
     });
-    canvas.addEventListener("pointermove", (ev) => {
+    track.addEventListener("pointermove", (ev) => {
       if (!entry.dragging) return;
       seekFromEvent(ev);
     });
     const endDrag = (ev) => {
       if (!entry.dragging) return;
       entry.dragging = false;
-      try { canvas.releasePointerCapture(ev.pointerId); } catch (e) {}
+      try { track.releasePointerCapture(ev.pointerId); } catch (e) {}
     };
-    canvas.addEventListener("pointerup", endDrag);
-    canvas.addEventListener("pointercancel", endDrag);
+    track.addEventListener("pointerup", endDrag);
+    track.addEventListener("pointercancel", endDrag);
     return entry;
   },
 
@@ -468,7 +471,7 @@ const Speaker = {
       resumeOffset = Math.min(entry.buffer ? entry.buffer.duration : 0, this.currentTime());
     }
     entry.buffer = concatBuffers(ctx, entry.buffer, chunk);
-    entry.peaks = computePeaks(entry.buffer, 80);
+    entry.peaks = computePeaks(entry.buffer, 72);
     if (wasPlayingThis) {
       this.playEntry(entry, resumeOffset);
     } else if (!this.playing) {
@@ -578,11 +581,14 @@ const Speaker = {
   },
 
   drawEntry(entry) {
-    if (!entry || !entry.canvas || entry.wrap.classList.contains("hidden")) return;
+    if (!entry || !entry.canvas || !entry.track || entry.wrap.classList.contains("hidden")) return;
     const c = entry.canvas;
-    fitCanvas(c);
+    const dpr = window.devicePixelRatio || 1;
+    const r = entry.track.getBoundingClientRect();
+    const w = Math.max(1, Math.floor(r.width * dpr));
+    const h = Math.max(1, Math.floor(r.height * dpr));
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
     const ctx = c.getContext("2d");
-    const w = c.width, h = c.height;
     ctx.clearRect(0, 0, w, h);
     const mid = h / 2;
     const dur = entry.buffer ? entry.buffer.duration : 0;
@@ -591,16 +597,16 @@ const Speaker = {
     entry.progress = prog;
     if (entry.timeEl) entry.timeEl.textContent = fmtTime(cur) + " / " + fmtTime(dur);
 
-    const peaks = entry.peaks && entry.peaks.length ? entry.peaks : new Array(64).fill(0.08);
+    const peaks = entry.peaks && entry.peaks.length ? entry.peaks : new Array(48).fill(0.08);
     const n = peaks.length;
-    const gap = Math.max(1.5, w * 0.006);
+    const gap = Math.max(1.5, w * 0.008);
     const bw = Math.max(1, (w - gap * (n - 1)) / n);
     const playX = prog * w;
 
     for (let i = 0; i < n; i++) {
       const x = i * (bw + gap);
       const amp = Math.max(0.08, peaks[i]);
-      const bh = Math.max(2 * (window.devicePixelRatio || 1), amp * h * 0.82);
+      const bh = Math.max(2 * dpr, amp * h * 0.82);
       const y = mid - bh / 2;
       ctx.fillStyle = x <= playX ? "rgba(255,255,255,0.95)" : "rgba(255,255,255,0.24)";
       ctx.beginPath();
@@ -609,10 +615,10 @@ const Speaker = {
       ctx.fill();
     }
 
-    const r = Math.max(3, 4 * (window.devicePixelRatio || 1));
+    const rad = Math.max(3, 4 * dpr);
     ctx.fillStyle = "#fff";
     ctx.beginPath();
-    ctx.arc(Math.max(r, Math.min(w - r, playX)), mid, r, 0, Math.PI * 2);
+    ctx.arc(Math.max(rad, Math.min(w - rad, playX)), mid, rad, 0, Math.PI * 2);
     ctx.fill();
   },
 
