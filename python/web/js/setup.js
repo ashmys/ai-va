@@ -1,0 +1,199 @@
+"use strict";
+
+const SETUP_ITEMS = [
+  {
+    id: "llamacpp",
+    job: "llamacpp",
+    title: "llama.cpp runtime",
+    desc: "Runs the model. Missing or too old (LFM3-Omni needs build 11960 / v0.8.0+).",
+    check: (st) => st.llamacpp.ok,
+    action: { label: "Install llama.cpp", post: "/api/install/llamacpp", note: "~50 MB download into bin/ - nothing else is touched" },
+  },
+  {
+    id: "model",
+    job: "model",
+    title: "LFM3-Omni-2B model (Q4_K_M)",
+    desc: "One model does speech recognition, chat and speech synthesis (~1.1 GB + 0.5 GB audio projector).",
+    check: (st) => st.model.ok && st.mmproj.ok,
+    action: { label: "Download model", post: "/api/install/model", note: "saved under user_data/models - downloads with resume" },
+  },
+  {
+    id: "server",
+    job: null,
+    title: "start llama.cpp server",
+    desc: "The local llama-server process that serves the model.",
+    check: (st) => st.server.up,
+    action: { label: "Start", post: "/api/llama/start", note: "loads the model, takes up to a minute on CPU" },
+  },
+];
+
+let setupVisible = false;
+let pollTimer = null;
+let autoSetupTriggered = false;
+
+async function checkSetup(force) {
+  let st;
+  try { st = await api("/api/status"); }
+  catch (e) { setStatus("server unreachable", "err"); return; }
+  if (st.ready) {
+    STATE.status = "ok";
+    if (setupVisible || force) hideSetup();
+    refreshStatus();
+    return;
+  }
+  const depsOk = st.llamacpp && st.llamacpp.ok && st.model && st.model.ok && st.mmproj && st.mmproj.ok;
+  if (depsOk && !(st.server && st.server.error)) {
+    STATE.status = "checking";
+    setStatus("starting llama-server...", "thinking");
+    if (setupVisible) hideSetup();
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(() => checkSetup(false), 1500);
+    return;
+  }
+  STATE.status = "setup";
+  setStatus("setup needed", "err");
+  renderSetup(st);
+  if (!autoSetupTriggered) {
+    try {
+      const cfg = await api("/api/settings");
+      if (cfg.auto_setup) {
+        autoSetupTriggered = true;
+        runAutoSetup(true);
+      }
+    } catch (e) {}
+  }
+}
+
+function renderSetup(st) {
+  const rows = $("setupRows");
+  rows.innerHTML = "";
+  for (const item of SETUP_ITEMS) {
+    const ok = item.check(st);
+    const row = document.createElement("div");
+    row.className = "srow" + (ok ? " ok" : "");
+    if (item.job) row.dataset.job = item.job;
+    const t = document.createElement("div");
+    t.className = "t";
+    t.textContent = item.title;
+    row.appendChild(t);
+    const d = document.createElement("div");
+    d.className = "d";
+    d.textContent = ok ? "installed"
+      : (item.id === "server" && st.server && st.server.error ? st.server.error : item.desc);
+    row.appendChild(d);
+    if (!ok) {
+      const bar = document.createElement("div");
+      bar.className = "bar hidden";
+      bar.innerHTML = "<i></i>";
+      row.appendChild(bar);
+      const log = document.createElement("div");
+      log.className = "slog";
+      row.appendChild(log);
+      const btn = document.createElement("button");
+      btn.className = "btn";
+      btn.textContent = item.action.label;
+      btn.addEventListener("click", () => runInstall(item, btn));
+      row.appendChild(btn);
+    }
+    rows.appendChild(row);
+  }
+  $("setup").classList.remove("hidden");
+  setupVisible = true;
+  pollProgress();
+}
+
+async function runInstall(item, btn) {
+  const yes = confirm(item.action.label + "?\n" + (item.action.note || ""));
+  if (!yes) return;
+  btn.disabled = true;
+  btn.textContent = "working...";
+  const row = btn.closest(".srow");
+  row.querySelector(".bar").classList.remove("hidden");
+  try { await apiPost(item.action.post); }
+  catch (e) {
+    toast("could not start: " + e.message);
+    btn.disabled = false;
+    btn.textContent = item.action.label;
+  }
+}
+
+async function pollProgress() {
+  if (!setupVisible) return;
+  let prog;
+  try { prog = await api("/api/install/progress"); } catch (e) { prog = {}; }
+  for (const key of ["llamacpp", "model"]) {
+    const j = prog[key];
+    if (!j) continue;
+    const row = $("setupRows").querySelector('[data-job="' + key + '"]');
+    if (!row || row.classList.contains("ok")) continue;
+    if (j.running || j.error) {
+      const bar = row.querySelector(".bar");
+      if (bar) bar.classList.remove("hidden");
+      const fill = row.querySelector(".bar > i");
+      if (fill) fill.style.width = (j.pct || 0) + "%";
+      const log = row.querySelector(".slog");
+      if (log) log.textContent = (j.error ? "error: " + j.error : (j.log || []).slice(-3).join("\n"));
+    }
+  }
+  const autoJob = prog.auto;
+  const autoLog = $("setupAutoLog");
+  if (autoLog && autoJob && (autoJob.running || autoJob.error || (autoJob.log || []).length)) {
+    autoLog.textContent = autoJob.error
+      ? "auto setup error: " + autoJob.error
+      : (autoJob.log || []).slice(-4).join("\n");
+  }
+  pollTimer = setTimeout(() => { pollProgress(); refreshSetupState(); }, 1200);
+}
+
+async function runAutoSetup(silent) {
+  if (!silent) {
+    const ok = confirm("Run auto setup? This will detect your GPU, install missing llama.cpp/model files, and start llama-server.");
+    if (!ok) return;
+  }
+  const btn = $("setupAuto");
+  if (btn) { btn.disabled = true; btn.textContent = "setting up..."; }
+  try {
+    await apiPost("/api/install/auto");
+    toast("auto setup started");
+  } catch (e) {
+    toast("auto setup failed: " + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = "Auto setup all"; }
+  }
+}
+
+async function refreshSetupState() {
+  try {
+    const st = await api("/api/status");
+    if (st.ready) {
+      hideSetup();
+      STATE.status = "ok";
+      refreshStatus();
+      toast("setup complete - you are ready");
+    } else if (!setupVisible) {
+      renderSetup(st);
+    } else {
+      const rows = $("setupRows").querySelectorAll(".srow");
+      const checks = [st.llamacpp.ok, st.model.ok && st.mmproj.ok, st.server.up];
+      rows.forEach((row, i) => {
+        if (checks[i] && !row.classList.contains("ok")) {
+          row.classList.add("ok");
+          const d = row.querySelector(".d");
+          if (d) d.textContent = "installed";
+        }
+      });
+    }
+  } catch (e) {}
+}
+
+function hideSetup() {
+  $("setup").classList.add("hidden");
+  setupVisible = false;
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+}
+
+function bindSetup() {
+  const autoBtn = $("setupAuto");
+  if (autoBtn) autoBtn.addEventListener("click", () => runAutoSetup(false));
+  $("setupClose").addEventListener("click", hideSetup);
+  $("setupRetry").addEventListener("click", () => checkSetup(true));
+}

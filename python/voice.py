@@ -1,0 +1,571 @@
+import base64
+import io
+import json
+import queue
+import re
+import sys
+import threading
+import time
+import urllib.request
+import wave
+
+import chat
+import llama
+
+# two tiers for Latin-script languages: distinctive words ("s", weight 2)
+# outweigh common function words ("w", weight 1); accented characters ("a")
+# add small evidence. Anything ambiguous stays English by default.
+LATIN_HINTS = {
+    "en": {"s": [], "w": ["the", "you", "and", "is", "what", "how", "hello", "please",
+                          "thanks", "this", "that", "with", "have", "are", "can", "would",
+                          "about", "just", "know", "want"], "a": []},
+    "es": {"s": ["gracias", "hola", "usted", "buenos"],
+           "w": ["que", "los", "las", "una", "para", "como", "pero", "por", "con",
+                 "muy", "qué", "cómo", "está", "es", "de", "en"], "a": ["ñ", "¿", "¡"]},
+    "fr": {"s": ["bonjour", "bonsoir", "merci", "oui"],
+           "w": ["les", "des", "une", "vous", "est", "pour", "dans", "avec", "pas",
+                 "je", "nous", "ce", "que", "quoi", "comment", "ça", "de", "en"],
+           "a": ["é", "è", "ç", "ê", "à", "ù", "ô"]},
+    "de": {"s": ["danke", "hallo", "bitte", "guten", "tschüss"],
+           "w": ["und", "die", "der", "das", "ist", "ich", "mit", "auch", "nicht",
+                 "ein", "eine", "wie", "es", "geht", "mir"], "a": ["ä", "ö", "ü", "ß"]},
+    "it": {"s": ["ciao", "grazie", "buongiorno", "prego", "scusi"],
+           "w": ["che", "sono", "non", "per", "con", "una", "come", "questo", "quello",
+                 "anche", "è"], "a": ["à", "è", "ì", "ò", "ù"]},
+    "pt": {"s": ["obrigado", "obrigada", "olá"],
+           "w": ["não", "você", "uma", "para", "com", "muito", "porque", "está", "é",
+                 "eu", "que", "por", "bem", "de"], "a": ["ã", "õ", "ç", "â", "ê"]},
+    "nl": {"s": ["hallo", "dank", "dankjewel", "goedemorgen"],
+           "w": ["het", "een", "van", "niet", "dat", "de", "en", "zijn", "ik", "met"],
+           "a": []},
+    "pl": {"s": ["cześć", "dziękuję", "dzień", "proszę", "dobry"],
+           "w": ["jest", "się", "nie", "dla", "jak", "tak", "ale"],
+           "a": ["ł", "ą", "ę", "ś", "ż", "ć", "ń"]},
+    "tr": {"s": ["merhaba", "teşekkür", "teşekkürler", "evet", "hayır"],
+           "w": ["bir", "için", "değil", "nasıl", "ben", "sen", "ve", "çok", "var"],
+           "a": ["ş", "ğ", "ı"]},
+    "id": {"s": ["terima", "kasih", "selamat"],
+           "w": ["yang", "tidak", "dengan", "untuk", "adalah", "saya", "dan", "itu",
+                 "ini", "apa"], "a": []},
+    "vi": {"s": ["xin", "cảm", "ơn"],
+           "w": ["không", "của", "và", "được", "là", "người", "những", "đây", "đó",
+                 "gì"], "a": ["đ", "ơ", "ư"]},
+}
+
+SCRIPTS = [
+    ("ko", re.compile(r"[\uac00-\ud7af]")),
+    ("ja", re.compile(r"[\u3040-\u30ff]")),
+    ("zh", re.compile(r"[\u4e00-\u9fff]")),
+    ("uk", re.compile(r"[\u0400-\u04ff]")),  # checked before ru so і/ї/є decide
+    ("ru", re.compile(r"[\u0400-\u04ff]")),
+    ("ar", re.compile(r"[\u0600-\u06ff]")),
+    ("he", re.compile(r"[\u0590-\u05ff]")),
+    ("hi", re.compile(r"[\u0900-\u097f]")),
+    ("th", re.compile(r"[\u0e00-\u0e7f]")),
+    ("el", re.compile(r"[\u0370-\u03ff]")),
+    ("bn", re.compile(r"[\u0980-\u09ff]")),
+    ("ta", re.compile(r"[\u0b80-\u0bff]")),
+]
+
+SENTENCE_END = ".!?;:"
+SENTENCE_CJK = "。！？；：、"
+SENTENCE_TAIL = "\"'”’)】」»"
+
+
+def detect_lang(text):
+    if not text:
+        return "en"
+    for code, rx in SCRIPTS[:3]:
+        if rx.search(text):
+            if code == "zh" and SCRIPTS[1][1].search(text):
+                return "ja"
+            return code
+    for code, rx in SCRIPTS[3:]:
+        if rx.search(text):
+            if code == "uk":
+                return "uk" if re.search(r"[ііїє]", text) else "ru"
+            return code
+    low = text.lower()
+    words = re.findall(r"[^\W\d_]+", low, re.UNICODE)
+    if not words:
+        return "en"
+    scores = {}
+    for code, hints in LATIN_HINTS.items():
+        s = 2 * sum(words.count(w) for w in hints["s"])
+        s += sum(words.count(w) for w in hints["w"])
+        s += min(sum(low.count(c) for c in hints["a"]), 3)
+        scores[code] = s
+    best = max(scores, key=lambda c: scores[c])
+    # default is English: switch only on a clear signal from another language
+    if best != "en" and scores[best] >= 2 and scores[best] > scores.get("en", 0):
+        return best
+    return "en"
+
+
+ABBREV = {"mr", "mrs", "ms", "dr", "st", "jr", "sr", "vs", "etc", "no", "fig",
+          "approx", "prof", "capt", "lt", "col", "sgt", "gen", "sen", "rep",
+          "rev", "inc", "ltd", "dept", "ave", "blvd", "ft", "al", "op", "cit"}
+
+
+def _is_abbrev(buf):
+    i = len(buf) - 2
+    j = i
+    while j >= 0 and buf[j].isalpha():
+        j -= 1
+    word = buf[j + 1:i + 1].lower()
+    return len(word) == 1 or word in ABBREV
+
+
+def split_sentences(text, max_len=240):
+    out = []
+    buf = ""
+    for ch in text:
+        buf += ch
+        boundary = ch in SENTENCE_END or ch in SENTENCE_CJK
+        if ch == "." and len(buf) >= 2 and (buf[-2].isdigit() or _is_abbrev(buf)):
+            boundary = False
+        if boundary:
+            out.append(buf.strip())
+            buf = ""
+        elif len(buf) >= max_len and (ch == " " or ch in SENTENCE_CJK):
+            out.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        out.append(buf.strip())
+    return [s for s in out if s]
+
+
+
+
+CLOSEST_TTS_LANG = {
+    "ms": "id",
+    "jv": "id",
+    "su": "id",
+    "tl": "id",
+    "fil": "id",
+    "yue": "zh",
+    "uk": "ru",
+    "be": "ru",
+    "bg": "ru",
+    "cs": "pl",
+    "sk": "pl",
+    "da": "nl",
+    "sv": "nl",
+    "nb": "nl",
+    "no": "nl",
+    "ca": "es",
+    "gl": "pt",
+    "ro": "it",
+    "he": "ar",
+    "ur": "hi",
+    "bn": "hi",
+    "ta": "hi",
+    "el": "it",
+}
+
+
+def resolve_tts_lang(detected_lang, cfg):
+    """Map detected reply language + user's tts_accent preference to a supported TTS locale."""
+    lang = CLOSEST_TTS_LANG.get(detected_lang, detected_lang)
+    accent = str(cfg.get("tts_accent") or "auto-us").strip()
+    if accent == "auto-gb":
+        return "en-GB" if lang == "en" else lang
+    if accent == "auto-us":
+        return "en-US" if lang == "en" else lang
+    return accent
+
+def clean_transcript(text):
+    t = re.sub(r"<\|[^>]*\|>", "", text or "")
+    t = re.sub(r"(?m)^\s*(assistant|user|system)\s*[:\-]\s*", "", t, flags=re.I)
+    t = re.sub(r"^\s*(assistant|user|system)\s*[\n:]+\s*", "", t, flags=re.I)
+    return t.strip()
+
+
+def pcm_to_wav(pcm, rate=16000):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def wav_pcm(wav_bytes):
+    with wave.open(io.BytesIO(wav_bytes), "rb") as w:
+        return w.readframes(w.getnframes()), w.getframerate()
+
+
+STYLE_HINT = {
+    "short": "1-3 short sentences",
+    "normal": "a few sentences",
+    "long": "as much detail as needed",
+}
+
+
+# browser app-window presence: when the last window closes, app.py shuts down
+CLIENT_LOCK = threading.Lock()
+_ACTIVE = 0
+_CONNECTED_ONCE = False
+
+
+def client_connected():
+    global _ACTIVE, _CONNECTED_ONCE
+    with CLIENT_LOCK:
+        _ACTIVE += 1
+        _CONNECTED_ONCE = True
+
+
+def client_disconnected():
+    global _ACTIVE
+    with CLIENT_LOCK:
+        _ACTIVE = max(0, _ACTIVE - 1)
+
+
+def active_clients():
+    with CLIENT_LOCK:
+        return _ACTIVE
+
+
+def ever_connected():
+    with CLIENT_LOCK:
+        return _CONNECTED_ONCE
+
+
+def api_key_hint(msg):
+    low = (msg or "").lower()
+    if "api key" in low or "unauthorized" in low or "forbidden" in low:
+        return " - set the matching API key in Settings, or clear the external server URL"
+    return ""
+
+
+class Session:
+    def __init__(self, conn, cfg):
+        self.conn = conn
+        self.cfg = cfg
+        self.hist = chat.Store.open()
+        self.gen = 0
+        self.gen_lock = threading.Lock()
+        self.utter = bytearray()
+        self.collect = False
+        self.turn_seq = 0
+        self.tts_q = queue.Queue()
+        self.tts_thread = None
+        self.stop_tts = None
+        self.tts_resp = None
+        self.last_lang = "en"
+
+    def send(self, obj):
+        try:
+            self.conn.send_text(json.dumps(obj, ensure_ascii=False))
+        except Exception as e:
+            print("[ws] send failed:", repr(e), file=sys.stderr, flush=True)
+
+    def bump(self):
+        with self.gen_lock:
+            self.gen += 1
+            return self.gen
+
+    def stale(self, gen):
+        return gen != self.gen
+
+    def run(self):
+        client_connected()
+        try:
+            self.send({"type": "ready", "history": self.hist.items, "settings": {
+                "voice": self.cfg.get("tts_voice"), "lang": self.cfg.get("lang"),
+                "style": self.cfg.get("style"),
+                "save_chat": bool(self.cfg.get("save_chat"))}})
+            self.send_sessions()
+            while self.conn.open:
+                try:
+                    msg = self.conn.recv()
+                except Exception:
+                    break
+                kind, payload = msg
+                if kind == "bytes":
+                    if self.collect:
+                        self.utter += payload
+                        if len(self.utter) > 16000 * 2 * 25:
+                            self.end_utterance()
+                    continue
+                try:
+                    data = json.loads(payload.decode())
+                except Exception:
+                    continue
+                t = data.get("type")
+                if t == "vad":
+                    if data.get("on"):
+                        self.collect = True
+                        self.utter = bytearray()
+                    elif self.collect:
+                        self.end_utterance()
+                elif t == "chat":
+                    self.bump()
+                    threading.Thread(target=self.turn, args=(data.get("text", ""), None),
+                                     daemon=True).start()
+                elif t == "interrupt":
+                    self.interrupt()
+                elif t == "new":
+                    self.bump()
+                    self.hist.reset()
+                    self.send({"type": "history", "history": []})
+                    self.send_sessions()
+                elif t == "sessions":
+                    self.send_sessions()
+                elif t == "open_session":
+                    self.bump()
+                    if self.hist.open_session(data.get("id")):
+                        self.send({"type": "history", "history": self.hist.items})
+                    self.send_sessions()
+                elif t == "delete_sessions":
+                    self.bump()
+                    self.hist.reset()
+                    chat.delete_all()
+                    self.send({"type": "history", "history": []})
+                    self.send_sessions()
+                elif t == "set_save":
+                    self.cfg.save({"save_chat": bool(data.get("on"))})
+                    self.send_sessions()
+                elif t == "edit_msg":
+                    idx = data.get("index")
+                    new_text = str(data.get("text") or "").strip()
+                    if isinstance(idx, int) and new_text and self.hist.edit(idx, new_text):
+                        self.send({"type": "history", "history": self.hist.items})
+                elif t == "tts_play":
+                    play_text = str(data.get("text") or "").strip()
+                    play_lang = str(data.get("lang") or "").strip() or None
+                    if play_text:
+                        self.interrupt()
+                        gen = self.gen
+                        self.tts_thread = threading.Thread(target=self.tts_worker, args=(gen,), daemon=True)
+                        self.stop_tts = threading.Event()
+                        self.tts_thread.start()
+                        if not play_lang:
+                            play_lang = self.cfg.get("lang")
+                            if play_lang == "auto":
+                                play_lang = detect_lang(play_text)
+                        self.tts_q.put((play_text, play_lang))
+                        self.tts_q.put(None)
+                elif t == "bye":
+                    break
+        finally:
+            client_disconnected()
+            self.bump()
+
+    def send_sessions(self):
+        self.send({"type": "sessions", "sessions": chat.list_sessions(),
+                   "current": self.hist.sid,
+                   "save": bool(self.cfg.get("save_chat"))})
+
+    def end_utterance(self):
+        self.collect = False
+        pcm = bytes(self.utter)
+        self.utter = bytearray()
+        if len(pcm) < 16000:
+            return
+        self.bump()
+        threading.Thread(target=self.turn, args=(None, pcm), daemon=True).start()
+
+    def interrupt(self):
+        self.bump()
+        self.drain_tts()
+        r = self.tts_resp
+        self.tts_resp = None
+        if r:
+            try:
+                r.close()
+            except Exception:
+                pass
+        self.send({"type": "interrupted"})
+
+    def drain_tts(self):
+        while True:
+            try:
+                self.tts_q.get_nowait()
+                if self.stop_tts:
+                    self.stop_tts.set()
+            except queue.Empty:
+                break
+
+    def turn(self, text, pcm):
+        gen = self.gen
+        try:
+            if pcm is not None:
+                wav = pcm_to_wav(pcm)
+                b64 = base64.b64encode(wav).decode()
+                sys_prompt = "Perform ASR." if self.cfg.get("lang") == "auto" \
+                    else "Perform ASR in %s." % self.cfg.get("lang")
+                payload = {
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": [
+                            {"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}]}],
+                    "temperature": 0, "stream": False}
+                asr_engine = str(self.cfg.get("asr_engine") or "lfm3").lower()
+                asr_base = (str(self.cfg.get("asr_url") or "").strip().rstrip("/")
+                            if asr_engine == "qwen3_asr" else "") or (llama.get().url() if llama.get() else "")
+                try:
+                    if asr_engine == "qwen3_asr":
+                        print("[qwen3-asr] POST " + asr_base + "/v1/chat/completions", flush=True)
+                    d = llama.get_json(asr_base + "/v1/chat/completions", payload, 300)
+                    text = d["choices"][0]["message"]["content"]
+                except Exception as e:
+                    msg = llama.error_text(e)
+                    self.send({"type": "error",
+                               "message": "speech recognition failed (%s via %s): %s%s" % (asr_engine, asr_base, msg, api_key_hint(msg))})
+                    return
+                text = clean_transcript(text)
+                if not text:
+                    return
+            if not text:
+                return
+            lang = detect_lang(text)
+            self.last_lang = lang
+            self.send({"type": "user", "text": text, "lang": lang})
+            self.hist.add("user", text)
+            self.turn_seq += 1
+            self.send({"type": "turn", "id": self.turn_seq})
+            self.speak_reply(gen)
+        except Exception as e:
+            self.send({"type": "error", "message": str(e)})
+
+    def speak_reply(self, gen):
+        hist = self.hist.messages()
+        payload = {"messages": hist, "stream": True, "temperature": 0.4,
+                   "top_k": 50, "repeat_penalty": 1.1,
+                   "max_tokens": 160 if self.cfg.get("style") == "short" else 700}
+        tts_mode = str(self.cfg.get("tts_mode") or "full").lower()
+        buf = ""
+        full = ""
+        t0 = time.monotonic()
+        tps = None
+        comp_tokens = None
+        self.tts_thread = None
+        self.stop_tts = threading.Event()
+        if tts_mode != "off":
+            self.tts_thread = threading.Thread(target=self.tts_worker, args=(gen,), daemon=True)
+            self.tts_thread.start()
+        try:
+            for ev in llama.stream_llm(llama.get().url(), payload):
+                if self.stale(gen):
+                    return
+                timings = ev.get("timings")
+                if isinstance(timings, dict) and timings.get("predicted_per_second"):
+                    tps = float(timings["predicted_per_second"])
+                usage = ev.get("usage")
+                if isinstance(usage, dict) and usage.get("completion_tokens"):
+                    comp_tokens = int(usage["completion_tokens"])
+                choices = ev.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta", {})
+                piece = delta.get("content") or ""
+                if not piece:
+                    continue
+                full += piece
+                buf += piece
+                self.send({"type": "text", "delta": piece})
+                if tts_mode == "sentence":
+                    for sent in split_sentences(buf):
+                        if self.stale(gen):
+                            return
+                        s_lang = self.cfg.get("lang")
+                        if s_lang == "auto":
+                            s_lang = detect_lang(sent)
+                        self.tts_q.put((sent, s_lang))
+                        buf = ""
+            elapsed = max(0.05, time.monotonic() - t0)
+            if tps is None:
+                est_tokens = comp_tokens if comp_tokens else max(1.0, len(full) / 3.5)
+                tps = est_tokens / elapsed
+            reply_lang = self.cfg.get("lang")
+            if reply_lang == "auto":
+                reply_lang = detect_lang(full)
+            if not self.stale(gen):
+                if tts_mode == "full" and full.strip():
+                    self.tts_q.put((full.strip(), reply_lang))
+                elif tts_mode == "sentence" and buf.strip():
+                    self.tts_q.put((buf.strip(), reply_lang))
+            self.hist.add("assistant", full)
+            self.send({"type": "done", "id": self.turn_seq, "lang": reply_lang, "tps": round(tps, 1)})
+        except Exception as e:
+            if self.stale(gen):
+                return
+            msg = llama.error_text(e)
+            hint = api_key_hint(msg)
+            if full:
+                elapsed = max(0.05, time.monotonic() - t0)
+                est_tps = round((comp_tokens if comp_tokens else max(1.0, len(full) / 3.5)) / elapsed, 1)
+                reply_lang = self.cfg.get("lang")
+                if reply_lang == "auto":
+                    reply_lang = detect_lang(full)
+                self.hist.add("assistant", full)
+                self.send({"type": "done", "id": self.turn_seq, "partial": True, "lang": reply_lang, "tps": est_tps})
+                self.send({"type": "error", "message": "reply stopped early: " + msg + hint})
+            else:
+                src = llama.get().url() if llama.get() else ""
+                self.send({"type": "error", "message": "the model failed (%s): %s%s" % (src, msg, hint)})
+        finally:
+            if tts_mode != "off":
+                self.tts_q.put(None)
+
+    def tts_worker(self, gen):
+        while True:
+            item = self.tts_q.get()
+            if item is None:
+                break
+            if self.stale(gen):
+                continue
+            if isinstance(item, tuple):
+                sent, lang = item
+            else:
+                sent = item
+                lang = self.cfg.get("lang")
+                if lang == "auto":
+                    lang = detect_lang(sent)
+            try:
+                temp = float(self.cfg.get("tts_temp"))
+            except Exception:
+                temp = 0.4
+            try:
+                rep = float(self.cfg.get("tts_repeat_penalty"))
+            except Exception:
+                rep = 1.2
+            tts_engine = str(self.cfg.get("tts_engine") or "lfm3").lower()
+            tts_lang = resolve_tts_lang(lang, self.cfg)
+            r = None
+            try:
+                if tts_engine == "kokoro":
+                    k_base = str(self.cfg.get("kokoro_url") or "http://127.0.0.1:8880").strip().rstrip("/")
+                    k_voice = str(self.cfg.get("kokoro_voice") or "af_heart").strip()
+                    body = {"model": "kokoro", "input": sent, "voice": k_voice, "response_format": "wav"}
+                    print("[kokoro-tts] POST " + k_base + "/v1/audio/speech (voice=" + k_voice + ")", flush=True)
+                    req = urllib.request.Request(
+                        k_base + "/v1/audio/speech", json.dumps(body).encode(),
+                        {"Content-Type": "application/json"})
+                else:
+                    body = {"input": sent, "lang": tts_lang, "voice": self.cfg.get("tts_voice"),
+                            "temperature": temp, "repeat_penalty": rep}
+                    req = urllib.request.Request(
+                        llama.get().url() + "/tts", json.dumps(body).encode(),
+                        llama.auth_headers({"Content-Type": "application/json"}))
+                r = urllib.request.urlopen(req, timeout=300)
+                self.tts_resp = r
+                wav = r.read()
+                self.tts_resp = None
+                if not self.stale(gen):
+                    self.send({"type": "audio", "data": base64.b64encode(wav).decode()})
+            except Exception as e:
+                if not self.stale(gen):
+                    msg = llama.error_text(e)
+                    self.send({"type": "error",
+                               "message": "speech synthesis failed (%s): %s%s" % (tts_engine, msg, api_key_hint(msg))})
+            finally:
+                if r:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+            if self.stop_tts and self.stop_tts.is_set():
+                break
