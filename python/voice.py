@@ -12,6 +12,8 @@ import wave
 
 import chat
 import llama
+import kokoro
+import models
 
 LATIN_HINTS = {
     "en": {"s": [], "w": ["the", "you", "and", "is", "what", "how", "hello", "please",
@@ -169,11 +171,64 @@ def resolve_tts_lang(detected_lang, cfg):
     return accent
 
 
+def clean_model_text(text):
+    t = text or ""
+    t = re.sub(r"[\ufeff\u200b-\u200f\u0000-\u0008\u000b\u000c\u000e-\u001f]", "", t)
+    if "<asr_text>" in t.lower():
+        t = re.split(r"<asr_text>", t, flags=re.I)[-1]
+        t = re.sub(r"</asr_text>", "", t, flags=re.I)
+    t = re.sub(r"<think>.*?</think>", "", t, flags=re.I | re.S)
+    t = re.sub(r"<think>.*$", "", t, flags=re.I | re.S)
+    t = re.sub(r"<\|[^>]*\|>", "", t)
+    t = re.sub(r"<\|[^>\s]*$", "", t)
+    t = re.sub(r"</?(?:s|im_start|im_end|asr_text|eot_id|begin_of_text|end_of_text|start_header_id|end_header_id|start_of_turn|end_of_turn)>", "", t, flags=re.I)
+    t = re.sub(r"<<?/?SYS>>?", "", t, flags=re.I)
+    t = re.sub(r"\[/?INST\]", "", t, flags=re.I)
+    t = re.sub(r"^\s*language\s+[A-Za-z\-]+(?:\s*[:\-])?\s*", "", t, flags=re.I)
+    t = re.sub(r"^\s*(?:assistant|ai|model|user|system)\s*[:\-]\s*", "", t, flags=re.I)
+    t = re.sub(r"(?m)^\s*(?:assistant|ai|model|user|system)\s*[:\-]\s*", "", t, flags=re.I)
+    t = re.sub(r"^\s*(?:assistant|user|system)\s*[\n:]+\s*", "", t, flags=re.I)
+    t = re.sub(r"\s*(?:assistant|user|system)\s*:?\s*$", "", t, flags=re.I)
+    return re.sub(r"[ \t]{2,}", " ", t).strip()
+
+
 def clean_transcript(text):
-    t = re.sub(r"<\|[^>]*\|>", "", text or "")
-    t = re.sub(r"(?m)^\s*(assistant|user|system)\s*[:\-]\s*", "", t, flags=re.I)
-    t = re.sub(r"^\s*(assistant|user|system)\s*[\n:]+\s*", "", t, flags=re.I)
-    return t.strip()
+    return clean_model_text(text)
+
+
+def prepare_tts_text(text):
+    """Normalize cleaned model text so neural TTS (LFM3/Kokoro/Chotu) skips punctuation noises."""
+    t = clean_model_text(text)
+    if not t:
+        return ""
+    # Strip markdown links [label](url) -> label, and bare URLs
+    t = re.sub(r"\[([^\]]+)\]\((?:https?://|www\.)[^)]+\)", r"\1", t)
+    t = re.sub(r"https?://\S+", "", t)
+    # Strip inline markdown/formatting chars that neural TTS can vocalize
+    t = re.sub(r"[`*_~]+", "", t)
+    t = re.sub(r"(?m)^\s*#{1,6}\s+", "", t)
+    t = re.sub(r"(?m)^\s*[-*•]+\s+", "", t)
+    # Normalize fancy punctuation / ellipsis / dashes to clean single forms
+    t = t.replace("…", ".").replace("—", ", ").replace("–", ", ")
+    t = t.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    # Remove spaces before punctuation
+    t = re.sub(r"\s+([,.;:!?、。！？；：])", r"\1", t)
+    # Collapse repeated / stacked punctuation that causes TTS clicks or extra sounds
+    t = re.sub(r"[!?！？]*[?？][!?！？]*", "?", t)
+    t = re.sub(r"[!！]{2,}", "!", t)
+    t = re.sub(r"\.{2,}", ".", t)
+    t = re.sub(r"。{2,}", "。", t)
+    t = re.sub(r"[,，]{2,}", ",", t)
+    t = re.sub(r"[;:；：]{2,}", ";", t)
+    t = re.sub(r"[,;:]+\s*([.!?。！？])", r"\1", t)
+    # Strip stray leading punctuation and dangling trailing commas/colons/dashes
+    t = re.sub(r"^[\s,.;:!?、。！？；：\-]+", "", t)
+    t = re.sub(r"[,;:\-\s]+$", "", t)
+    t = re.sub(r"[ \t]{2,}", " ", t).strip()
+    # Skip chunks with no spoken characters (punctuation-only)
+    if not re.search(r"[\w\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f]", t, re.UNICODE):
+        return ""
+    return t
 
 
 def normalize_pcm(pcm, target_peak=0.75, max_gain=6.0):
@@ -275,7 +330,9 @@ class Session:
         self.tts_resp = None
         self.llm_resp = None
         self.last_lang = "en"
+        self.last_raw_user = None
         self.temp_chat = False
+        self.sample_rate = int(self.cfg.get("sample_rate") or 16000)
 
     def send(self, obj):
         try:
@@ -308,7 +365,14 @@ class Session:
                 "voice_input": bool(self.cfg.get("voice_input")),
                 "wait_for_ai_voice": self.cfg.get("wait_for_ai_voice") is not False,
                 "mic_threshold": float(self.cfg.get("mic_threshold") if self.cfg.get("mic_threshold") is not None else 0.25),
-                "config_profile": str(self.cfg.get("config_profile") or "optimized")}})
+                "config_profile": str(self.cfg.get("config_profile") or "optimized"),
+                "audio_input_mode": str(self.cfg.get("audio_input_mode") or "16khz_mono"),
+                "asr_engine": str(self.cfg.get("asr_engine") or "lfm3"),
+                "tts_engine": str(self.cfg.get("tts_engine") or "lfm3"),
+                "a2a_enabled": bool(self.cfg.get("a2a_enabled")),
+                "llm_model": str(self.cfg.get("llm_model") or self.cfg.get("model") or ""),
+                "asr_model": str(self.cfg.get("asr_model") or ""),
+                "tts_model": str(self.cfg.get("tts_model") or "")}})
             if self.hist.items:
                 self.stream_history()
             self.send_sessions()
@@ -321,7 +385,7 @@ class Session:
                 if kind == "bytes":
                     if self.collect:
                         self.utter += payload
-                        if len(self.utter) > 16000 * 2 * 25:
+                        if len(self.utter) > max(16000, self.sample_rate) * 2 * 25:
                             self.end_utterance()
                     continue
                 try:
@@ -355,6 +419,17 @@ class Session:
                     if self.hist.open_session(data.get("id")):
                         self.stream_history()
                     self.send_sessions()
+                elif t == "delete_session":
+                    sid = data.get("id")
+                    if sid:
+                        was_cur = chat._safe_name(sid) == self.hist.sid
+                        chat.delete_session(sid)
+                        if was_cur:
+                            self.bump()
+                            self.hist.reset()
+                            self.temp_chat = False
+                            self.send({"type": "history", "history": [], "temp": False})
+                    self.send_sessions()
                 elif t == "delete_sessions":
                     self.bump()
                     self.hist.reset()
@@ -383,19 +458,28 @@ class Session:
                 elif t == "tts_play":
                     play_text = str(data.get("text") or "").strip()
                     play_lang = str(data.get("lang") or "").strip() or None
-                    msg_idx = data.get("index")
+                    play_key = data.get("key")
+                    if not play_key and data.get("index") is not None:
+                        play_key = "b" + str(data.get("index"))
+                    play_text = prepare_tts_text(play_text)
                     if play_text:
                         self.interrupt()
                         gen = self.gen
-                        self.tts_thread = threading.Thread(target=self.tts_worker, args=(gen, msg_idx), daemon=True)
+                        q = queue.Queue()
+                        self.tts_q = q
                         self.stop_tts = threading.Event()
-                        self.tts_thread.start()
                         if not play_lang:
                             play_lang = self.cfg.get("lang")
                             if play_lang == "auto":
                                 play_lang = detect_lang(play_text)
-                        self.tts_q.put((play_text, play_lang))
-                        self.tts_q.put(None)
+                        q.put((play_text, play_lang))
+                        q.put(None)
+                        self.tts_thread = threading.Thread(target=self.tts_worker, args=(gen, play_key, q), daemon=True)
+                        self.tts_thread.start()
+                elif t == "audio_cfg":
+                    sr = data.get("sample_rate")
+                    if isinstance(sr, (int, float)) and 8000 <= int(sr) <= 96000:
+                        self.sample_rate = int(sr)
                 elif t == "bye":
                     break
         finally:
@@ -414,32 +498,142 @@ class Session:
                    "current": self.hist.sid,
                    "save": bool(self.cfg.get("save_chat"))})
 
+    def _is_a2a_mode(self):
+        asr = str(self.cfg.get("asr_engine") or "lfm3").lower()
+        llm_path = str(self.cfg.get("llm_model") or self.cfg.get("model") or "")
+        return bool(self.cfg.get("a2a_enabled")) or asr == "haru_a2a" or llama.is_haru_model(llm_path)
+
+    def _active_rate(self):
+        mode = str(self.cfg.get("audio_input_mode") or "16khz_mono").lower()
+        if mode == "16khz_mono":
+            return 16000
+        if mode == "model_default":
+            return models.model_default_sample_rate(self.cfg.get("llm_model") or self.cfg.get("model") or "")
+        return self.sample_rate or 16000
+
     def end_utterance(self):
         self.collect = False
         pcm = bytes(self.utter)
         self.utter = bytearray()
-        if len(pcm) < 9600:
+        rate = self._active_rate()
+        min_bytes = int(rate * 2 * 0.3)
+        if len(pcm) < min_bytes:
             self.send({"type": "stt_state", "state": "idle"})
+            return
+        if self._is_a2a_mode():
+            self.bump()
+            gen = self.gen
+            self.send({"type": "stt_state", "state": "transcribing"})
+            threading.Thread(target=self.a2a_turn, args=(pcm, gen, rate), daemon=True).start()
             return
         self.send({"type": "stt_state", "state": "transcribing"})
         threading.Thread(target=self.transcribe_only, args=(pcm,), daemon=True).start()
 
+    def a2a_turn(self, pcm, gen, rate=24000):
+        try:
+            pcm = normalize_pcm(pcm)
+            wav = pcm_to_wav(pcm, rate=rate)
+            b64 = base64.b64encode(wav).decode()
+            self.turn_seq += 1
+            turn_id = self.turn_seq
+            self.send({"type": "stt_state", "state": "idle"})
+            self.send({"type": "user", "text": "[audio]", "lang": self.last_lang})
+            self.send({"type": "turn", "id": turn_id})
+            hist = [
+            {"role": m["role"], "content": clean_model_text(m["content"]) if isinstance(m.get("content"), str) else m.get("content")}
+            for m in self.hist.messages()
+        ]
+            hist.append({"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}
+            ]})
+            ms = models.get_model_settings(self.cfg, self.cfg.get("llm_model") or self.cfg.get("model") or "")
+            payload = {
+                "messages": hist,
+                "modalities": ["text", "audio"],
+                "stream": True,
+                "temperature": float(ms.get("temperature", 0.4)),
+                "top_k": int(ms.get("top_k", 50)),
+                "repeat_penalty": float(ms.get("repeat_penalty", 1.1)),
+                "max_tokens": int(ms.get("max_tokens", 240 if self.cfg.get("style") == "short" else 700)),
+            }
+            full = ""
+            t0 = time.monotonic()
+            tps = None
+            audio_chunks = []
+            for ev in llama.stream_llm(
+                llama.get().url(),
+                payload,
+                on_open=lambda r: setattr(self, "llm_resp", r),
+            ):
+                if self.stale(gen):
+                    return
+                timings = ev.get("timings")
+                if isinstance(timings, dict) and timings.get("predicted_per_second"):
+                    tps = float(timings["predicted_per_second"])
+                choices = ev.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta", {})
+                piece = delta.get("content") or ""
+                if piece:
+                    full += piece
+                    self.send({"type": "text", "delta": piece})
+                aud = delta.get("audio") or {}
+                if isinstance(aud, dict):
+                    if aud.get("transcript") and not piece:
+                        t_piece = aud["transcript"]
+                        full += t_piece
+                        self.send({"type": "text", "delta": t_piece})
+                    if aud.get("data"):
+                        audio_chunks.append(aud["data"])
+            self.llm_resp = None
+            elapsed = max(0.05, time.monotonic() - t0)
+            if tps is None:
+                tps = max(1.0, len(full) / 3.5) / elapsed
+            reply_lang = detect_lang(full) if full else self.last_lang
+            self.hist.add("user", "[audio]", persist=not self.temp_chat)
+            if full:
+                raw_full = full
+                full = clean_model_text(raw_full)
+                self.hist.add("assistant", full, persist=not self.temp_chat, raw=raw_full, lang=reply_lang, tps=tps)
+            self.send({"type": "done", "id": turn_id, "lang": reply_lang, "tps": round(tps, 1), "a2a": True})
+            for chunk_b64 in audio_chunks:
+                if self.stale(gen):
+                    return
+                self.send({"type": "audio", "data": chunk_b64, "turn_id": turn_id})
+        except Exception as e:
+            self.llm_resp = None
+            if not self.stale(gen):
+                msg = llama.error_text(e)
+                self.send({"type": "error", "message": "audio-to-audio failed: %s%s" % (msg, api_key_hint(msg))})
+
     def transcribe_only(self, pcm):
         try:
             pcm = normalize_pcm(pcm)
-            wav = pcm_to_wav(pcm)
+            wav = pcm_to_wav(pcm, rate=self._active_rate())
             b64 = base64.b64encode(wav).decode()
-            sys_prompt = "Perform ASR." if self.cfg.get("lang") == "auto" \
-                else "Perform ASR in %s." % self.cfg.get("lang")
-            payload = {
-                "messages": [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": [
-                        {"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}]}],
-                "temperature": 0, "stream": False}
             asr_engine = str(self.cfg.get("asr_engine") or "lfm3").lower()
-            asr_base = (str(self.cfg.get("asr_url") or "").strip().rstrip("/")
-                        if asr_engine == "qwen3_asr" else "") or (llama.get().url() if llama.get() else "")
+            msgs = [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}]}]
+            if asr_engine != "qwen3_asr":
+                sys_prompt = "Perform ASR." if self.cfg.get("lang") == "auto" \
+                    else "Perform ASR in %s." % self.cfg.get("lang")
+                msgs.insert(0, {"role": "system", "content": sys_prompt})
+            payload = {"messages": msgs, "temperature": 0, "stream": False}
+            if asr_engine == "qwen3_asr":
+                asr_url = str(self.cfg.get("asr_url") or "").strip().rstrip("/")
+                asr_srv = llama.get_asr()
+                if not asr_url and asr_srv is not None:
+                    self.send({"type": "stt_state", "state": "starting ASR..."})
+                    if not asr_srv.ensure_started(timeout=120):
+                        self.send({"type": "stt_state", "state": "idle"})
+                        self.send({"type": "error", "message": "Qwen3-ASR failed to start: " + (asr_srv.last_error or "unknown error")})
+                        return
+                asr_base = asr_url or (asr_srv.url() if asr_srv else (llama.get().url() if llama.get() else ""))
+                if self.cfg.get("asr_model"):
+                    payload["model"] = str(self.cfg.get("asr_model"))
+            else:
+                asr_base = llama.get().url() if llama.get() else ""
             try:
                 if asr_engine == "qwen3_asr":
                     print("[qwen3-asr] POST " + asr_base + "/v1/chat/completions", flush=True)
@@ -458,6 +652,7 @@ class Session:
                 self.send({"type": "error",
                            "message": "speech recognition failed (%s via %s): %s%s" % (asr_engine, asr_base, msg, api_key_hint(msg))})
                 return
+            self.last_raw_user = text
             text = clean_transcript(text)
             if not text:
                 self.send({"type": "stt_state", "state": "idle"})
@@ -494,21 +689,24 @@ class Session:
     def turn(self, text, pcm):
         gen = self.gen
         try:
+            raw_user = None
             if pcm is not None:
                 pcm = normalize_pcm(pcm)
-                wav = pcm_to_wav(pcm)
+                wav = pcm_to_wav(pcm, rate=self._active_rate())
                 b64 = base64.b64encode(wav).decode()
-                sys_prompt = "Perform ASR." if self.cfg.get("lang") == "auto" \
-                    else "Perform ASR in %s." % self.cfg.get("lang")
-                payload = {
-                    "messages": [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": [
-                            {"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}]}],
-                    "temperature": 0, "stream": False}
                 asr_engine = str(self.cfg.get("asr_engine") or "lfm3").lower()
-                asr_base = (str(self.cfg.get("asr_url") or "").strip().rstrip("/")
-                            if asr_engine == "qwen3_asr" else "") or (llama.get().url() if llama.get() else "")
+                msgs = [{"role": "user", "content": [
+                    {"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}]}]
+                if asr_engine != "qwen3_asr":
+                    sys_prompt = "Perform ASR." if self.cfg.get("lang") == "auto" \
+                        else "Perform ASR in %s." % self.cfg.get("lang")
+                    msgs.insert(0, {"role": "system", "content": sys_prompt})
+                payload = {"messages": msgs, "temperature": 0, "stream": False}
+                if asr_engine == "qwen3_asr":
+                    asr_srv = llama.get_asr()
+                    asr_base = str(self.cfg.get("asr_url") or "").strip().rstrip("/") or (asr_srv.url() if asr_srv else (llama.get().url() if llama.get() else ""))
+                else:
+                    asr_base = llama.get().url() if llama.get() else ""
                 try:
                     d = llama.get_json(asr_base + "/v1/chat/completions", payload, 300)
                     text = d["choices"][0]["message"]["content"]
@@ -517,15 +715,20 @@ class Session:
                     self.send({"type": "error",
                                "message": "speech recognition failed (%s via %s): %s%s" % (asr_engine, asr_base, msg, api_key_hint(msg))})
                     return
+                raw_user = text
+                self.last_raw_user = None
                 text = clean_transcript(text)
                 if not text:
                     return
+            else:
+                raw_user = self.last_raw_user
+                self.last_raw_user = None
             if not text:
                 return
             lang = detect_lang(text)
             self.last_lang = lang
             self.send({"type": "user", "text": text, "lang": lang})
-            self.hist.add("user", text, persist=not self.temp_chat)
+            self.hist.add("user", text, persist=not self.temp_chat, raw=raw_user, lang=lang)
             self.turn_seq += 1
             self.send({"type": "turn", "id": self.turn_seq})
             self.speak_reply(gen, self.turn_seq)
@@ -534,9 +737,16 @@ class Session:
 
     def speak_reply(self, gen, turn_id):
         hist = self.hist.messages()
-        payload = {"messages": hist, "stream": True, "temperature": 0.4,
-                   "top_k": 50, "repeat_penalty": 1.1,
-                   "max_tokens": 160 if self.cfg.get("style") == "short" else 700}
+        ms = models.get_model_settings(self.cfg, self.cfg.get("llm_model") or self.cfg.get("model") or "")
+        default_max = 160 if self.cfg.get("style") == "short" else 700
+        payload = {
+            "messages": hist,
+            "stream": True,
+            "temperature": float(ms.get("temperature", 0.4)),
+            "top_k": int(ms.get("top_k", 50)),
+            "repeat_penalty": float(ms.get("repeat_penalty", 1.1)),
+            "max_tokens": int(ms.get("max_tokens", default_max)),
+        }
         tts_mode = str(self.cfg.get("tts_mode") or "full").lower()
         buf = ""
         full = ""
@@ -547,6 +757,11 @@ class Session:
         self.tts_thread = None
         self.stop_tts = threading.Event()
         try:
+            llm_srv = llama.get()
+            if llm_srv is not None and not llm_srv.ensure_started(timeout=90):
+                self.send({"type": "error", "message": "the model failed to start: " + (llm_srv.last_error or "server is down")})
+                self.send({"type": "done", "id": turn_id, "partial": True, "lang": self.last_lang, "tps": 0.0})
+                return
             for ev in llama.stream_llm(
                 llama.get().url(),
                 payload,
@@ -592,8 +807,10 @@ class Session:
                     pending_tts.append((full.strip(), reply_lang))
                 elif tts_mode == "sentence" and buf.strip():
                     pending_tts.append((buf.strip(), reply_lang))
-            self.hist.add("assistant", full, persist=not self.temp_chat)
-            self.send({"type": "done", "id": turn_id, "lang": reply_lang, "tps": round(tps, 1)})
+            raw_full = full
+            full = clean_model_text(raw_full)
+            self.hist.add("assistant", full, persist=not self.temp_chat, raw=raw_full, lang=reply_lang, tps=tps)
+            self.send({"type": "done", "id": turn_id, "lang": reply_lang, "tps": round(tps, 1), "text": full})
         except Exception as e:
             self.llm_resp = None
             if self.stale(gen):
@@ -606,8 +823,10 @@ class Session:
                 reply_lang = self.cfg.get("lang")
                 if reply_lang == "auto":
                     reply_lang = detect_lang(full)
-                self.hist.add("assistant", full, persist=not self.temp_chat)
-                self.send({"type": "done", "id": turn_id, "partial": True, "lang": reply_lang, "tps": est_tps})
+                raw_full = full
+                full = clean_model_text(raw_full)
+                self.hist.add("assistant", full, persist=not self.temp_chat, raw=raw_full, lang=reply_lang, tps=est_tps, partial=True)
+                self.send({"type": "done", "id": turn_id, "partial": True, "lang": reply_lang, "tps": est_tps, "text": full})
                 self.send({"type": "error", "message": "reply stopped early: " + msg + hint})
             else:
                 src = llama.get().url() if llama.get() else ""
@@ -615,16 +834,19 @@ class Session:
         finally:
             self.llm_resp = None
             if tts_mode != "off" and pending_tts and not self.stale(gen):
-                self.tts_thread = threading.Thread(
-                    target=self.tts_worker, args=(gen, turn_id), daemon=True)
-                self.tts_thread.start()
+                q = queue.Queue()
+                self.tts_q = q
                 for item in pending_tts:
-                    self.tts_q.put(item)
-                self.tts_q.put(None)
+                    q.put(item)
+                q.put(None)
+                self.tts_thread = threading.Thread(
+                    target=self.tts_worker, args=(gen, turn_id, q), daemon=True)
+                self.tts_thread.start()
 
-    def tts_worker(self, gen, msg_id=None):
+    def tts_worker(self, gen, msg_id=None, q=None):
+        work_q = q if q is not None else self.tts_q
         while True:
-            item = self.tts_q.get()
+            item = work_q.get()
             if item is None:
                 break
             if self.stale(gen):
@@ -636,6 +858,9 @@ class Session:
                 lang = self.cfg.get("lang")
                 if lang == "auto":
                     lang = detect_lang(sent)
+            sent = prepare_tts_text(sent)
+            if not sent:
+                continue
             try:
                 temp = float(self.cfg.get("tts_temp"))
             except Exception:
@@ -647,18 +872,42 @@ class Session:
             tts_engine = str(self.cfg.get("tts_engine") or "lfm3").lower()
             tts_lang = resolve_tts_lang(lang, self.cfg)
             r = None
+            if not self.stale(gen):
+                self.send({"type": "tts_state", "state": "generating", "turn_id": msg_id})
             try:
-                if tts_engine == "kokoro":
-                    k_base = str(self.cfg.get("kokoro_url") or "http://127.0.0.1:8880").strip().rstrip("/")
-                    k_voice = str(self.cfg.get("kokoro_voice") or "af_heart").strip()
-                    body = {"model": "kokoro", "input": sent, "voice": k_voice, "response_format": "wav"}
-                    print("[kokoro-tts] POST " + k_base + "/v1/audio/speech (voice=" + k_voice + ")", flush=True)
+                ms_tts = models.get_model_settings(self.cfg, self.cfg.get("tts_model") or "")
+                eff_temp = float(ms_tts.get("tts_temp", temp))
+                eff_rep = float(ms_tts.get("tts_repeat_penalty", rep))
+                eff_voice = ms_tts.get("tts_voice", self.cfg.get("tts_voice"))
+                if tts_engine == "chotu" and str(tts_lang).lower().startswith("en"):
+                    c_base = str(self.cfg.get("chotu_url") or "").strip().rstrip("/") or (llama.get().url() if llama.get() else "")
+                    body = {
+                        "input": sent,
+                        "lang": "en",
+                        "voice": eff_voice,
+                        "temperature": eff_temp,
+                        "repeat_penalty": eff_rep,
+                        "response_format": "wav",
+                    }
+                    if self.cfg.get("tts_model"):
+                        body["model"] = str(self.cfg.get("tts_model"))
+                    print("[chotu-tts] POST " + c_base + "/tts", flush=True)
                     req = urllib.request.Request(
-                        k_base + "/v1/audio/speech", json.dumps(body).encode(),
-                        {"Content-Type": "application/json"})
-                    r = urllib.request.urlopen(req, timeout=300)
-                    self.tts_resp = r
-                    wav = r.read()
+                        c_base + "/tts", json.dumps(body).encode(),
+                        llama.auth_headers({"Content-Type": "application/json"}))
+                    with llama.COMPUTE_LOCK:
+                        if self.stale(gen):
+                            continue
+                        r = urllib.request.urlopen(req, timeout=300)
+                        self.tts_resp = r
+                        wav = r.read()
+                        self.tts_resp = None
+                elif tts_engine == "kokoro":
+                    k_voice = str(self.cfg.get("kokoro_voice") or "af_heart").strip()
+                    wav = kokoro.synthesize(
+                        sent, self.cfg, voice=k_voice, lang=tts_lang,
+                        timeout=300, on_open=lambda resp: setattr(self, "tts_resp", resp),
+                    )
                     self.tts_resp = None
                 else:
                     body = {"input": sent, "lang": tts_lang, "voice": self.cfg.get("tts_voice"),
@@ -689,5 +938,7 @@ class Session:
                         r.close()
                     except Exception:
                         pass
+                if not self.stale(gen):
+                    self.send({"type": "tts_state", "state": "idle", "turn_id": msg_id})
             if self.stop_tts and self.stop_tts.is_set():
                 break

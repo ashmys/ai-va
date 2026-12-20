@@ -227,6 +227,10 @@ async function loadSettings() {
   $("sVoice").value = s.tts_voice || "female";
   $("sTtsAccent").value = s.tts_accent || "auto-us";
   $("sAsrEngine").value = s.asr_engine || "lfm3";
+  if ($("sAudioInputMode")) $("sAudioInputMode").value = s.audio_input_mode || "16khz_mono";
+  if ($("sChotuUrl")) $("sChotuUrl").value = s.chotu_url || "";
+  if ($("sModelDirs")) $("sModelDirs").value = Array.isArray(s.model_dirs) ? s.model_dirs.join("\n") : (s.model_dirs || "");
+  if (typeof syncModelUI === "function") syncModelUI(true);
   $("sAsrUrl").value = s.asr_url || "";
   $("sTtsEngine").value = s.tts_engine || "lfm3";
   $("sKokoroUrl").value = s.kokoro_url || "http://127.0.0.1:8880";
@@ -281,6 +285,13 @@ async function saveSettings() {
     config_profile: currentProfile,
     tts_voice: $("sVoice").value,
     tts_accent: $("sTtsAccent").value,
+    audio_input_mode: $("sAudioInputMode") ? $("sAudioInputMode").value : "16khz_mono",
+    model_dirs: $("sModelDirs") ? $("sModelDirs").value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) : [],
+    llm_model: $("sLlmModel") ? $("sLlmModel").value : "",
+    model: $("sLlmModel") && $("sLlmModel").value ? $("sLlmModel").value : (STATE.settings.model || ""),
+    asr_model: $("sAsrModel") ? $("sAsrModel").value : "",
+    tts_model: $("sTtsModel") ? $("sTtsModel").value : "",
+    chotu_url: $("sChotuUrl") ? $("sChotuUrl").value.trim() : "",
     asr_engine: $("sAsrEngine").value,
     asr_url: $("sAsrUrl").value.trim(),
     tts_engine: $("sTtsEngine").value,

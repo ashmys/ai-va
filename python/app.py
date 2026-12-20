@@ -11,12 +11,15 @@ import sys
 import threading
 import time
 import urllib.parse
+from pathlib import Path
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import config
 import doctor
+import kokoro
 import llama
+import models
 import voice
 import ws
 
@@ -193,6 +196,22 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
 
+    def _models_payload(self):
+        cfg = config.CFG
+        data = models.scan_models(cfg)
+        active_llm = llama.find_model(cfg)
+        data["active"] = {
+            "llm_model": str(cfg.get("llm_model") or cfg.get("model") or (active_llm or "")),
+            "asr_model": str(cfg.get("asr_model") or ""),
+            "asr_mmproj": str(cfg.get("asr_mmproj") or ""),
+            "tts_model": str(cfg.get("tts_model") or ""),
+            "asr_engine": str(cfg.get("asr_engine") or "lfm3"),
+            "tts_engine": str(cfg.get("tts_engine") or "lfm3"),
+            "a2a_enabled": bool(cfg.get("a2a_enabled")),
+            "audio_input_mode": str(cfg.get("audio_input_mode") or "16khz_mono"),
+        }
+        return data
+
     def read_body(self):
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -214,6 +233,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({k: cfg.get(k) for k in config.DEFAULTS})
         if route == "/api/device/profiles":
             return self.send_json(config.device_profiles())
+        if route == "/api/models":
+            return self.send_json(self._models_payload())
+        if route == "/api/models/settings":
+            qs = urllib.parse.parse_qs(parsed.query)
+            mpath = (qs.get("model") or [str(config.CFG.get("llm_model") or config.CFG.get("model") or "")])[0]
+            return self.send_json({"model": mpath, "key": models.model_settings_key(mpath),
+                                   "settings": models.get_model_settings(config.CFG, mpath)})
         if route == "/api/health":
             return self.send_json({"ok": True})
         if route.startswith("/static/"):
@@ -249,8 +275,23 @@ class Handler(BaseHTTPRequestHandler):
         route = urllib.parse.urlparse(self.path).path
         if route == "/api/settings":
             body = self.read_body()
+            prev = {k: config.CFG.get(k) for k in (
+                "llm_model", "model", "asr_engine", "asr_model", "asr_url",
+                "tts_engine", "tts_model", "ctx", "ngl", "llama_server", "base_url",
+            )}
             config.CFG.save(body)
-            return self.send_json({"saved": True})
+            llm_changed = any(config.CFG.get(k) != prev[k] for k in ("llm_model", "model", "ctx", "ngl", "llama_server", "base_url"))
+            asr_changed = any(config.CFG.get(k) != prev[k] for k in ("asr_engine", "asr_model", "asr_url", "ngl", "llama_server"))
+            tts_changed = any(config.CFG.get(k) != prev[k] for k in ("tts_engine", "tts_model"))
+            if tts_changed and (str(config.CFG.get("tts_engine") or "").lower() != "kokoro" or config.CFG.get("tts_model") != prev["tts_model"]):
+                kokoro.unload()
+            if asr_changed and llama.get_asr() is not None:
+                llama.stop_unused_asr(config.CFG)
+                if str(config.CFG.get("asr_engine") or "").lower() == "qwen3_asr" and not str(config.CFG.get("asr_url") or "").strip():
+                    threading.Thread(target=llama.get_asr().restart, daemon=True).start()
+            if llm_changed and llama.get() is not None:
+                threading.Thread(target=llama.get().restart, daemon=True).start()
+            return self.send_json({"saved": True, "restarted": {"llm": llm_changed, "asr": asr_changed, "tts": tts_changed}})
         if route == "/api/window":
             body = self.read_body()
             patch = {}
@@ -267,6 +308,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(doctor.start_llamacpp_install())
         if route == "/api/install/model":
             return self.send_json(doctor.start_model_install())
+        if route == "/api/install/kokoro":
+            return self.send_json(doctor.start_kokoro_install())
         if route == "/api/install/auto":
             return self.send_json(doctor.start_auto_install())
         if route == "/api/llama/restart":
@@ -275,7 +318,82 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"restarting": True})
         if route == "/api/llama/start":
             threading.Thread(target=llama.get().start, daemon=True).start()
+            if str(config.CFG.get("asr_engine") or "").lower() == "qwen3_asr" and not str(config.CFG.get("asr_url") or "").strip():
+                threading.Thread(target=llama.get_asr().start, daemon=True).start()
             return self.send_json({"starting": True})
+        if route == "/api/models/organize":
+            moved = models.auto_organize_models(config.CFG)
+            return self.send_json({"ok": True, "moved": moved, "models": self._models_payload()})
+        if route == "/api/models/scan":
+            body = self.read_body()
+            extra = body.get("model_dirs")
+            if extra is not None:
+                dirs = models.parse_extra_dirs(extra)
+                config.CFG.save({"model_dirs": dirs})
+            return self.send_json(self._models_payload())
+        if route == "/api/models/select":
+            body = self.read_body()
+            role = str(body.get("role") or "llm").lower()
+            path = str(body.get("path") or "").strip()
+            engine = str(body.get("engine") or "").strip()
+            patch = {}
+            restart = False
+            if role in ("llm", "omni", "a2a"):
+                if path:
+                    patch["llm_model"] = path
+                    patch["model"] = path
+                    if role == "a2a" or llama.is_haru_model(path):
+                        patch["a2a_enabled"] = True
+                        patch["asr_engine"] = "haru_a2a"
+                    else:
+                        patch["a2a_enabled"] = False
+                        if config.CFG.get("asr_engine") == "haru_a2a":
+                            patch["asr_engine"] = "lfm3"
+                    restart = True
+            elif role == "stt":
+                if engine:
+                    patch["asr_engine"] = engine
+                if path:
+                    patch["asr_model"] = path
+                    if "qwen3-asr" in path.lower() or "qwen-asr" in path.lower():
+                        patch["asr_engine"] = "qwen3_asr"
+                        for e in models.scan_models(config.CFG)["items"]:
+                            if e["path"] == path and e.get("mmproj"):
+                                patch["asr_mmproj"] = e["mmproj"]
+                                break
+            elif role == "tts":
+                if engine:
+                    patch["tts_engine"] = engine
+                if path:
+                    patch["tts_model"] = path
+                    pl = path.lower()
+                    if "kokoro" in pl:
+                        patch["tts_engine"] = "kokoro"
+                    elif "chotu" in pl:
+                        patch["tts_engine"] = "chotu"
+            if patch:
+                config.CFG.save(patch)
+            if role == "tts" and (str(config.CFG.get("tts_engine") or "").lower() != "kokoro" or path):
+                kokoro.unload()
+            if role in ("llm", "omni", "a2a"):
+                llama.stop_unused_asr(config.CFG)
+            if restart and llama.get() is not None:
+                threading.Thread(target=llama.get().restart, daemon=True).start()
+            if role == "stt" and llama.get_asr() is not None:
+                llama.stop_unused_asr(config.CFG)
+                if str(config.CFG.get("asr_engine") or "").lower() == "qwen3_asr" and not str(config.CFG.get("asr_url") or "").strip():
+                    threading.Thread(target=llama.get_asr().restart, daemon=True).start()
+            return self.send_json({"ok": True, "restarting": restart, "patch": patch, "models": self._models_payload()})
+        if route == "/api/models/settings":
+            body = self.read_body()
+            mpath = str(body.get("model") or config.CFG.get("llm_model") or config.CFG.get("model") or "")
+            patch = body.get("settings") if isinstance(body.get("settings"), dict) else {}
+            saved = models.set_model_settings(config.CFG, mpath, patch)
+            if any(k in patch for k in ("ctx", "ngl", "mmproj")):
+                active = str(config.CFG.get("llm_model") or config.CFG.get("model") or "")
+                if active and models.model_settings_key(active) == models.model_settings_key(mpath) and llama.get() is not None:
+                    threading.Thread(target=llama.get().restart, daemon=True).start()
+            return self.send_json({"ok": True, "model": mpath, "key": models.model_settings_key(mpath), "settings": saved})
         self.send_json({"error": "not found"}, 404)
 
     def ws_upgrade(self):
@@ -315,6 +433,11 @@ def shutdown_all(httpd=None):
     print("[ai-va] app window closed - shutting down", flush=True)
     try:
         llama.get().stop()
+    except Exception:
+        pass
+    try:
+        if llama.get_asr():
+            llama.get_asr().stop()
     except Exception:
         pass
     if httpd is not None:
@@ -387,6 +510,16 @@ def main():
         config.CFG.save({"port": args.port})
     port = int(config.CFG.get("port"))
 
+    moved = models.auto_organize_models(config.CFG)
+    for m in moved:
+        print('[models] organized %s -> %s' % (Path(m['from']).name, m['to']), flush=True)
+    picked = models.auto_select_defaults(config.CFG)
+    if picked:
+        summary = []
+        for k, v in picked.items():
+            s = str(v)
+            summary.append("%s=%s" % (k, Path(s).name if ("/" in s or "\\" in s) else s))
+        print("[models] auto-selected defaults: " + ", ".join(summary), flush=True)
     llama.init(config.CFG)
     atexit.register(llama.get().stop)
     _install_signal_handlers()
@@ -404,11 +537,14 @@ def main():
 
     _install_signal_handlers(srv)
     threading.Thread(target=llama.get().start, daemon=True).start()
+    if str(config.CFG.get("asr_engine") or "").lower() == "qwen3_asr" and not str(config.CFG.get("asr_url") or "").strip():
+        threading.Thread(target=llama.get_asr().start, daemon=True).start()
     threading.Thread(target=presence_watchdog, args=(srv,), daemon=True).start()
     url = "http://127.0.0.1:%d" % port
     print("[ai-va] UI:      " + url)
     print("[config] settings: " + str(config.ENV_FILE))
-    print("[ai-va] model:   LFM3-Omni-2B (Q4_K_M) via llama.cpp on :%d" % llama.get().port)
+    _m = llama.find_model(config.CFG)
+    print("[ai-va] model:   %s via llama.cpp on :%d" % (_m.name if _m else "none", llama.get().port))
     if config.detect_gpu():
         print("[ai-va] gpu:     %s (GPU layers auto-set to %d)" % (
             config.gpu_name() or "NVIDIA GPU", config.CFG.get("ngl")))

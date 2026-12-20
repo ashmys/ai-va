@@ -514,6 +514,86 @@ class RegressionFixes(unittest.TestCase):
         self.assertTrue(config.DEFAULTS["dsp_spectral"])
         self.assertTrue(config.DEFAULTS["dsp_gate"])
 
+
+
+    def test_jsonl_saves_raw_text_alongside_cleaned(self):
+        import json
+        import tempfile
+        old_dir = config.CHAT_DIR
+        old_save = config.CFG.data.get("save_chat", True)
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                config.CHAT_DIR = Path(td)
+                config.CFG.data["save_chat"] = True
+                s = chat.Store()
+                raw_u = "language English<asr_text>Hello world</asr_text>"
+                clean_u = voice.clean_transcript(raw_u)
+                s.add("user", clean_u, raw=raw_u)
+                s.add("assistant", "Hi there!", raw="Hi there!")
+                lines = [json.loads(line) for line in s.read_raw().splitlines() if line.strip()]
+                self.assertEqual(len(lines), 2)
+                self.assertEqual(lines[0]["text"], "Hello world")
+                self.assertEqual(lines[0]["raw"], raw_u)
+                self.assertEqual(lines[1]["text"], "Hi there!")
+                self.assertNotIn("raw", lines[1])
+                msgs = s.messages()
+                self.assertEqual(msgs[1]["content"], "Hello world")
+                self.assertNotIn("raw", msgs[1])
+            finally:
+                config.CHAT_DIR = old_dir
+                config.CFG.data["save_chat"] = old_save
+
+
+
+    def test_delete_single_session_file(self):
+        import tempfile
+        old_dir = config.CHAT_DIR
+        old_save = config.CFG.data.get("save_chat", True)
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                config.CHAT_DIR = Path(td)
+                config.CFG.data["save_chat"] = True
+                s = chat.Store()
+                s.add("user", "hello")
+                sid = s.sid
+                self.assertTrue((Path(td) / (sid + ".jsonl")).is_file())
+                self.assertTrue(chat.delete_session(sid))
+                self.assertFalse((Path(td) / (sid + ".jsonl")).is_file())
+                self.assertFalse(chat.delete_session(sid))
+            finally:
+                config.CHAT_DIR = old_dir
+                config.CFG.data["save_chat"] = old_save
+
+    def test_store_persists_lang_and_tps_stats(self):
+        import tempfile
+        old_dir = config.CHAT_DIR
+        old_save = config.CFG.data.get("save_chat", True)
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                config.CHAT_DIR = Path(td)
+                config.CFG.data["save_chat"] = True
+                s = chat.Store()
+                s.add("user", "hello", lang="en")
+                s.add("assistant", "hi there", lang="en", tps=123.4, partial=True)
+                sid = s.sid
+                s2 = chat.Store()
+                self.assertTrue(s2.open_session(sid))
+                self.assertEqual(s2.items[0].get("lang"), "en")
+                self.assertEqual(s2.items[1].get("lang"), "en")
+                self.assertAlmostEqual(s2.items[1].get("tps"), 123.4, places=1)
+                self.assertTrue(s2.items[1].get("partial"))
+            finally:
+                config.CHAT_DIR = old_dir
+                config.CFG.data["save_chat"] = old_save
+
+    def test_prepare_tts_text_strips_punctuation_artifacts(self):
+        self.assertEqual(voice.prepare_tts_text("Hello!!!"), "Hello!")
+        self.assertEqual(voice.prepare_tts_text("Really?!"), "Really?")
+        self.assertEqual(voice.prepare_tts_text("Wait... okay , fine ."), "Wait. okay, fine.")
+        self.assertEqual(voice.prepare_tts_text("**Bold** and `code` — nice,"), "Bold and code, nice")
+        self.assertEqual(voice.prepare_tts_text(".,!?"), "")
+        self.assertEqual(voice.prepare_tts_text("language English<asr_text>Hi!</asr_text>"), "Hi!")
+
     def test_store_raw_jsonl_edit(self):
         import tempfile
         old_dir = config.CHAT_DIR
@@ -546,6 +626,297 @@ class RegressionFixes(unittest.TestCase):
         b = pool.acquire()
         self.assertIs(a, b)
         self.assertEqual(b, {})
+
+
+
+class ModularModelsAndHygiene(unittest.TestCase):
+    def test_doc_and_script_line_limits(self):
+        root = Path(__file__).resolve().parent.parent
+        for name in ("AGENTS.md", "README.md"):
+            lines = (root / name).read_text(encoding="utf-8").splitlines()
+            self.assertLess(len(lines), 100, f"{name} has {len(lines)} lines (must be < 100)")
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            if any(part in {".git", "user_data", "bin", "dist", "__pycache__"} for part in rel.parts):
+                continue
+            if path.suffix in {".py", ".js", ".css", ".html", ".sh", ".bat"}:
+                count = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
+                self.assertLess(count, 1000, f"{rel} has {count} lines (must be < 1000)")
+
+    def test_models_recursive_scan_and_classify(self):
+        import models
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "stt" / "qwen3-asr-0.6b").mkdir(parents=True)
+            (root / "stt" / "qwen3-asr-0.6b" / "Qwen3-ASR-0.6B-Q8_0.gguf").write_bytes(b"a")
+            (root / "stt" / "qwen3-asr-0.6b" / "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf").write_bytes(b"b")
+            (root / "llm").mkdir(parents=True)
+            (root / "llm" / "Qwen3-0.6B-Q8_0.gguf").write_bytes(b"c")
+            (root / "omni").mkdir(parents=True)
+            (root / "omni" / "Haru-4B-Q4_K_M.gguf").write_bytes(b"d")
+            (root / "tts").mkdir(parents=True)
+            (root / "tts" / "Chotu-TTS-v0.3-Q4_K_M.gguf").write_bytes(b"e")
+            orig = config.MODELS_DIR
+            try:
+                config.MODELS_DIR = root
+                res = models.scan_models(None, extra_dirs=[])
+            finally:
+                config.MODELS_DIR = orig
+            by_name = {e["filename"]: e for e in res["items"]}
+            self.assertEqual(by_name["Qwen3-ASR-0.6B-Q8_0.gguf"]["role"], "stt")
+            self.assertTrue(by_name["Qwen3-ASR-0.6B-Q8_0.gguf"]["mmproj"].endswith("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"))
+            self.assertEqual(by_name["Qwen3-0.6B-Q8_0.gguf"]["role"], "llm")
+            self.assertEqual(by_name["Haru-4B-Q4_K_M.gguf"]["role"], "a2a")
+            self.assertEqual(by_name["Haru-4B-Q4_K_M.gguf"]["default_sample_rate"], 24000)
+            self.assertEqual(by_name["Chotu-TTS-v0.3-Q4_K_M.gguf"]["role"], "tts")
+
+    def test_audio_input_mode_default(self):
+        self.assertEqual(config.DEFAULTS.get("audio_input_mode"), "16khz_mono")
+        self.assertEqual(config.DEFAULTS.get("sample_rate"), 16000)
+        self.assertEqual(config.DEFAULTS.get("audio_channels"), 1)
+
+    def test_model_specific_settings_roundtrip(self):
+        import models
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            orig_file = config.ENV_FILE
+            orig_user = config.USER
+            try:
+                config.USER = Path(td)
+                config.ENV_FILE = Path(td) / "settings.json"
+                cfg = config.Config()
+                models.set_model_settings(cfg, "/tmp/Qwen3-0.6B-Q8_0.gguf", {"temperature": 0.2, "ctx": 8192})
+                got = models.get_model_settings(cfg, "/other/Qwen3-0.6B-Q8_0.gguf")
+                self.assertEqual(got.get("temperature"), 0.2)
+                self.assertEqual(got.get("ctx"), 8192)
+            finally:
+                config.ENV_FILE = orig_file
+                config.USER = orig_user
+
+    def test_haru_detection_and_viz_markers(self):
+        import llama
+        self.assertTrue(llama.is_haru_model("Haru-4B-Q4_K_M.gguf"))
+        self.assertFalse(llama.is_haru_model("Qwen3-0.6B-Q8_0.gguf"))
+        vjs = (Path(__file__).resolve().parent.parent / "python" / "web" / "js" / "voice.js").read_text(encoding="utf-8")
+        self.assertIn("rgba(130,130,140,", vjs)
+        self.assertIn("passed", vjs)
+
+
+
+    def test_mmproj_never_mismatches_different_model(self):
+        import llama
+        import models
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lfm = root / "LFM3-Omni-2B-Q4_K_M.gguf"
+            qwen_mm = root / "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
+            lfm.write_bytes(b"a")
+            qwen_mm.write_bytes(b"b")
+            orig = config.MODELS_DIR
+            try:
+                config.MODELS_DIR = root
+                self.assertFalse(models.mmproj_matches_model(qwen_mm, lfm))
+                self.assertIsNone(llama.find_mmproj({}, lfm))
+            finally:
+                config.MODELS_DIR = orig
+
+    def test_auto_organize_flat_models_and_remap(self):
+        import llama
+        import models
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "models"
+            root.mkdir()
+            lfm = root / "LFM3-Omni-2B-Q4_K_M.gguf"
+            lfm_mm = root / "mmproj-LFM3-Omni-2B-Q8_0.gguf"
+            qwen_asr = root / "Qwen3-ASR-0.6B-Q8_0.gguf"
+            qwen_mm = root / "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
+            qwen_llm = root / "Qwen3-0.6B-Q8_0.gguf"
+            for f in (lfm, lfm_mm, qwen_asr, qwen_mm, qwen_llm):
+                f.write_bytes(b"x")
+            orig_models = config.MODELS_DIR
+            orig_env = config.ENV_FILE
+            orig_user = config.USER
+            try:
+                config.MODELS_DIR = root
+                config.USER = Path(td)
+                config.ENV_FILE = Path(td) / "settings.json"
+                cfg = config.Config()
+                cfg.save({"model": str(lfm), "mmproj": str(qwen_mm)})
+                moved = models.auto_organize_models(cfg)
+                self.assertEqual(len(moved), 5)
+                new_lfm = root / "omni" / "lfm3-omni-2b" / "LFM3-Omni-2B-Q4_K_M.gguf"
+                new_lfm_mm = root / "omni" / "lfm3-omni-2b" / "mmproj-LFM3-Omni-2B-Q8_0.gguf"
+                new_asr = root / "stt" / "qwen3-asr-0.6b" / "Qwen3-ASR-0.6B-Q8_0.gguf"
+                new_asr_mm = root / "stt" / "qwen3-asr-0.6b" / "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
+                new_llm = root / "llm" / "qwen3-0.6b" / "Qwen3-0.6B-Q8_0.gguf"
+                for nf in (new_lfm, new_lfm_mm, new_asr, new_asr_mm, new_llm):
+                    self.assertTrue(nf.is_file(), f"missing {nf}")
+                self.assertEqual(Path(cfg.get("model")), new_lfm)
+                self.assertEqual(llama.find_mmproj(cfg, new_lfm), new_lfm_mm)
+                self.assertEqual(llama.find_mmproj(cfg, new_asr), new_asr_mm)
+            finally:
+                config.MODELS_DIR = orig_models
+                config.ENV_FILE = orig_env
+                config.USER = orig_user
+
+
+
+    def test_qwen3_defaults_and_mmproj_requirement(self):
+        import models
+        import tempfile
+        self.assertFalse(models.model_needs_mmproj("Qwen3-0.6B-Q8_0.gguf"))
+        self.assertTrue(models.model_needs_mmproj("LFM3-Omni-2B-Q4_K_M.gguf"))
+        self.assertTrue(models.model_needs_mmproj("Qwen3-ASR-0.6B-Q8_0.gguf"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "models"
+            (root / "omni" / "lfm3-omni-2b").mkdir(parents=True)
+            (root / "omni" / "lfm3-omni-2b" / "LFM3-Omni-2B-Q4_K_M.gguf").write_bytes(b"a")
+            (root / "llm" / "qwen3-0.6b").mkdir(parents=True)
+            (root / "llm" / "qwen3-0.6b" / "Qwen3-0.6B-Q8_0.gguf").write_bytes(b"b")
+            (root / "stt" / "qwen3-asr-0.6b").mkdir(parents=True)
+            (root / "stt" / "qwen3-asr-0.6b" / "Qwen3-ASR-0.6B-Q8_0.gguf").write_bytes(b"c")
+            (root / "stt" / "qwen3-asr-0.6b" / "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf").write_bytes(b"d")
+            orig_m, orig_e, orig_u = config.MODELS_DIR, config.ENV_FILE, config.USER
+            try:
+                config.MODELS_DIR = root
+                config.USER = Path(td)
+                config.ENV_FILE = Path(td) / "settings.json"
+                cfg = config.Config()
+                patch = models.auto_select_defaults(cfg)
+                self.assertTrue(patch["llm_model"].endswith("Qwen3-0.6B-Q8_0.gguf"))
+                self.assertTrue(patch["asr_model"].endswith("Qwen3-ASR-0.6B-Q8_0.gguf"))
+                self.assertTrue(patch["asr_mmproj"].endswith("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"))
+                self.assertEqual(patch["asr_engine"], "qwen3_asr")
+            finally:
+                config.MODELS_DIR, config.ENV_FILE, config.USER = orig_m, orig_e, orig_u
+
+
+
+    def test_kokoro_onnx_organize_and_dual_server(self):
+        import kokoro
+        import llama
+        import models
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "models"
+            root.mkdir()
+            onnx = root / "kokoro-v1.0.onnx"
+            voices = root / "voices-v1.0.bin"
+            onnx.write_bytes(b"o")
+            voices.write_bytes(b"v")
+            orig_m, orig_e, orig_u = config.MODELS_DIR, config.ENV_FILE, config.USER
+            try:
+                config.MODELS_DIR = root
+                config.USER = Path(td)
+                config.ENV_FILE = Path(td) / "settings.json"
+                cfg = config.Config()
+                moved = models.auto_organize_models(cfg)
+                self.assertEqual(len(moved), 2)
+                patch = models.auto_select_defaults(cfg)
+                self.assertEqual(patch.get("tts_engine"), "kokoro")
+                self.assertTrue(patch.get("tts_model", "").endswith("kokoro-v1.0.onnx"))
+                mp, vp = kokoro.find_kokoro_files(cfg)
+                self.assertIsNotNone(mp)
+                self.assertIsNotNone(vp)
+                self.assertEqual(vp.name, "voices-v1.0.bin")
+                llama.init(cfg)
+                self.assertNotEqual(llama.get().port, llama.get_asr().port)
+                self.assertEqual(llama.get_asr().role, "asr")
+            finally:
+                config.MODELS_DIR, config.ENV_FILE, config.USER = orig_m, orig_e, orig_u
+
+
+
+    def test_clean_transcript_qwen3_asr_tags(self):
+        self.assertEqual(
+            voice.clean_transcript("language Portuguese<asr_text>o testando três"),
+            "o testando três",
+        )
+        self.assertEqual(
+            voice.clean_transcript("language Chinese<asr_text>嗯，这是其中一个未来。"),
+            "嗯，这是其中一个未来。",
+        )
+        self.assertEqual(
+            voice.clean_transcript("language English<asr_text>Can you hear me?</asr_text>"),
+            "Can you hear me?",
+        )
+
+
+
+    def test_hot_swap_unload_helpers(self):
+        import kokoro
+        import llama
+        kokoro._INSTANCE = object()
+        kokoro._LOADED_PAIR = ("a", "b")
+        self.assertTrue(kokoro.is_loaded())
+        kokoro.unload()
+        self.assertFalse(kokoro.is_loaded())
+        self.assertEqual(kokoro._LOADED_PAIR, (None, None))
+        class FakeCfg:
+            def __init__(self, d): self.d = d
+            def get(self, k): return self.d.get(k)
+        llama.init(FakeCfg({"llama_port": 8817, "asr_port": 8818, "asr_engine": "lfm3"}))
+        stopped = []
+        llama.get_asr().stop = lambda: stopped.append(True)
+        llama.stop_unused_asr(FakeCfg({"asr_engine": "lfm3", "asr_url": ""}))
+        self.assertEqual(stopped, [True])
+
+
+
+    def test_kokoro_runtime_install_hook_present(self):
+        import doctor
+        import kokoro
+        self.assertTrue(callable(kokoro.runtime_available))
+        self.assertTrue(callable(doctor.start_kokoro_install))
+        self.assertIn("kokoro", doctor.progress())
+        setup_js = (Path(__file__).resolve().parent.parent / "python" / "web" / "js" / "setup.js").read_text(encoding="utf-8")
+        self.assertIn("/api/install/kokoro", setup_js)
+        self.assertIn("Install kokoro-onnx", setup_js)
+
+
+
+    def test_dual_server_distinct_pid_files(self):
+        import llama
+        class FakeCfg:
+            def __init__(self, d): self.d = d
+            def get(self, k): return self.d.get(k)
+        llama.init(FakeCfg({"llama_port": 8817, "asr_port": 8818, "asr_engine": "qwen3_asr"}))
+        self.assertNotEqual(llama.get().pid_file, llama.get_asr().pid_file)
+        self.assertTrue(llama.get().pid_file.name.endswith("llama-llm.pid"))
+        self.assertTrue(llama.get_asr().pid_file.name.endswith("llama-asr.pid"))
+
+
+
+    def test_cross_model_text_cleanup_for_tts(self):
+        self.assertEqual(
+            voice.clean_model_text("<|im_start|>assistant\n<think>hmm</think>Hello world!<|im_end|>"),
+            "Hello world!",
+        )
+        self.assertEqual(
+            voice.clean_model_text("language English<asr_text>Hi there</s>"),
+            "Hi there",
+        )
+        self.assertEqual(
+            voice.clean_model_text("[INST] Assistant: Testing audio. [/INST]"),
+            "Testing audio.",
+        )
+
+
+
+    def test_edit_full_swap_and_tts_proc_ui(self):
+        root = Path(__file__).resolve().parent.parent
+        chat_js = (root / "python" / "web" / "js" / "chat.js").read_text(encoding="utf-8")
+        css = (root / "python" / "web" / "app.css").read_text(encoding="utf-8")
+        self.assertIn("tts_state", chat_js)
+        self.assertIn("Processing audio for TTS...", chat_js)
+        self.assertIn('thread.classList.add("hidden")', chat_js)
+        self.assertIn(".tts-proc", css)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

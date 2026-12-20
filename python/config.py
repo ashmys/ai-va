@@ -141,6 +141,7 @@ DEFAULTS = {
     "base_url": "",
     "api_key": "",
     "llama_port": 8817,
+    "asr_port": 8818,
     "model": "",
     "mmproj": "",
     "ctx": recommended_ctx(),
@@ -150,9 +151,20 @@ DEFAULTS = {
     "tts_mode": "full",
     "tts_temp": 0.4,
     "tts_repeat_penalty": 1.2,
+    "model_dirs": [],
+    "llm_model": "",
+    "asr_model": "",
+    "asr_mmproj": "",
+    "tts_model": "",
+    "a2a_enabled": False,
+    "model_settings": {},
+    "audio_input_mode": "16khz_mono",
+    "sample_rate": 16000,
+    "audio_channels": 1,
     "asr_engine": "lfm3",
     "asr_url": "",
     "tts_engine": "lfm3",
+    "chotu_url": "",
     "kokoro_url": "http://127.0.0.1:8880",
     "kokoro_voice": "af_heart",
     "lang": "auto",
@@ -231,15 +243,15 @@ class Config:
         try:
             saved = json.loads(ENV_FILE.read_text())
             self.data = dict(DEFAULTS)
-            self.data.update({k: v for k, v in saved.items() if k in DEFAULTS})
+            if isinstance(saved, dict):
+                self.data.update(saved)
         except Exception:
             self.data = dict(DEFAULTS)
 
     def save(self, patch):
         with self.lock:
             for k, v in patch.items():
-                if k in DEFAULTS:
-                    self.data[k] = v
+                self.data[k] = v
             USER.mkdir(parents=True, exist_ok=True)
             tmp = ENV_FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.data, indent=2), encoding="utf-8")

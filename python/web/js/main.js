@@ -5,6 +5,7 @@ function main() {
   bindSidebar();
   bindSetup();
   bindSettings();
+  if (typeof bindModelPicker === "function") bindModelPicker();
   requestAnimationFrame(drawViz);
   checkSetup(true);
   connectChat();

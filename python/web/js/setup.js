@@ -5,17 +5,39 @@ const SETUP_ITEMS = [
     id: "llamacpp",
     job: "llamacpp",
     title: "llama.cpp runtime",
-    desc: "Runs the model. Missing or too old (LFM3-Omni needs build 11960 / v0.8.0+).",
+    desc: "Runs the model. Missing or too old (needs build 11960+).",
     check: (st) => st.llamacpp.ok,
+    info: (st) => st.llamacpp.path ? "installed (" + st.llamacpp.path + ")" : "installed",
     action: { label: "Install llama.cpp", post: "/api/install/llamacpp", note: "~50 MB download into bin/ - nothing else is touched" },
   },
   {
     id: "model",
     job: "model",
-    title: "LFM3-Omni-2B model (Q4_K_M)",
-    desc: "One model does speech recognition, chat and speech synthesis (~1.1 GB + 0.5 GB audio projector).",
+    title: "LLM model (default: Qwen3-0.6B-Q8_0.gguf)",
+    desc: "Chat model (or LFM3-Omni-2B Q4_K_M). Put .gguf files under user_data/models/.",
     check: (st) => st.model.ok && st.mmproj.ok,
-    action: { label: "Download model", post: "/api/install/model", note: "saved under user_data/models - downloads with resume" },
+    info: (st) => "installed: " + (st.model.name || st.model.path || "external") + (st.mmproj && st.mmproj.name ? " + " + st.mmproj.name : ""),
+    action: { label: "Download LFM3-Omni", post: "/api/install/model", note: "saved under user_data/models/omni/lfm3-omni-2b - downloads with resume" },
+  },
+  {
+    id: "stt",
+    job: null,
+    title: "STT model (default: Qwen3-ASR-0.6B-Q8_0.gguf)",
+    desc: "Optional speech recognition model + mmproj-Qwen3-ASR-0.6B-Q8_0.gguf.",
+    check: (st) => !!(st.stt && st.stt.found) || !!(st.model && st.model.ok && st.mmproj && st.mmproj.ok),
+    info: (st) => st.stt && st.stt.found ? "installed: " + st.stt.name + " (" + st.stt.engine + ")" : "using active omni model",
+    optional: true,
+    action: null,
+  },
+  {
+    id: "tts",
+    job: "kokoro",
+    title: "TTS model & runtime (Kokoro / Chotu / LFM3)",
+    desc: "Kokoro ONNX files found locally, but kokoro-onnx is not installed yet.",
+    check: (st) => !(st.tts && st.tts.runtime_needed),
+    info: (st) => st.tts && st.tts.found ? "installed: " + st.tts.name + " (" + st.tts.engine + ")" : "using configured TTS engine (" + ((st.tts && st.tts.engine) || "lfm3") + ")",
+    optional: true,
+    action: { label: "Install kokoro-onnx", post: "/api/install/kokoro", note: "runs: python -m pip install kokoro-onnx" },
   },
   {
     id: "server",
@@ -23,6 +45,7 @@ const SETUP_ITEMS = [
     title: "start llama.cpp server",
     desc: "The local llama-server process that serves the model.",
     check: (st) => st.server.up,
+    info: (st) => "running (" + (st.server.url || "local") + ")",
     action: { label: "Start", post: "/api/llama/start", note: "loads the model, takes up to a minute on CPU" },
   },
 ];
@@ -35,7 +58,7 @@ async function checkSetup(force) {
   let st;
   try { st = await api("/api/status"); }
   catch (e) { setStatus("server unreachable", "err"); return; }
-  if (st.ready) {
+  if (st.ready && !(st.tts && st.tts.runtime_needed)) {
     STATE.status = "ok";
     STATE.modelReady = true;
     if (setupVisible || force) hideSetup();
@@ -44,7 +67,7 @@ async function checkSetup(force) {
     return;
   }
   STATE.modelReady = false;
-  const depsOk = st.llamacpp && st.llamacpp.ok && st.model && st.model.ok && st.mmproj && st.mmproj.ok;
+  const depsOk = st.llamacpp && st.llamacpp.ok && st.model && st.model.ok && st.mmproj && st.mmproj.ok && !(st.tts && st.tts.runtime_needed);
   if (depsOk && !(st.server && st.server.error)) {
     STATE.status = "checking";
     setStatus("starting llama-server...", "thinking");
@@ -81,10 +104,12 @@ function renderSetup(st) {
     row.appendChild(t);
     const d = document.createElement("div");
     d.className = "d";
-    d.textContent = ok ? "installed"
-      : (item.id === "server" && st.server && st.server.error ? st.server.error : item.desc);
+    d.textContent = ok ? (item.info ? item.info(st) : "installed")
+      : (item.id === "server" && st.server && st.server.error ? st.server.error
+        : (item.id === "model" && st.model && st.model.ok && !st.mmproj.ok
+          ? "model found (" + (st.model.name || st.model.path) + "), missing matching mmproj" : item.desc));
     row.appendChild(d);
-    if (!ok) {
+    if (!ok && item.action) {
       const bar = document.createElement("div");
       bar.className = "bar hidden";
       bar.innerHTML = "<i></i>";
@@ -92,11 +117,35 @@ function renderSetup(st) {
       const log = document.createElement("div");
       log.className = "slog";
       row.appendChild(log);
+      const btnRow = document.createElement("div");
+      btnRow.className = "row actions";
       const btn = document.createElement("button");
       btn.className = "btn";
       btn.textContent = item.action.label;
       btn.addEventListener("click", () => runInstall(item, btn));
-      row.appendChild(btn);
+      btnRow.appendChild(btn);
+      if (item.id === "tts" && st.tts) {
+        const cmdText = st.tts.install_cmd || st.tts.global_cmd || "pip install kokoro-onnx";
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn ghost";
+        copyBtn.textContent = "Copy command";
+        copyBtn.title = cmdText;
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(cmdText);
+            toast("copied: " + cmdText);
+          } catch (e) {
+            window.prompt("Copy and run in cmd / terminal:", cmdText);
+          }
+        });
+        btnRow.appendChild(copyBtn);
+        const cmdHint = document.createElement("div");
+        cmdHint.className = "slog";
+        cmdHint.textContent = "Terminal (global): " + (st.tts.global_cmd || "pip install kokoro-onnx") + "\nActive Python: " + cmdText;
+        row.appendChild(cmdHint);
+      }
+      row.appendChild(btnRow);
     }
     rows.appendChild(row);
   }
@@ -124,7 +173,7 @@ async function pollProgress() {
   if (!setupVisible) return;
   let prog;
   try { prog = await api("/api/install/progress"); } catch (e) { prog = {}; }
-  for (const key of ["llamacpp", "model"]) {
+  for (const key of ["llamacpp", "model", "kokoro"]) {
     const j = prog[key];
     if (!j) continue;
     const row = $("setupRows").querySelector('[data-job="' + key + '"]');
@@ -178,7 +227,7 @@ async function refreshSetupState() {
       renderSetup(st);
     } else {
       const rows = $("setupRows").querySelectorAll(".srow");
-      const checks = [st.llamacpp.ok, st.model.ok && st.mmproj.ok, st.server.up];
+      const checks = SETUP_ITEMS.map((item) => item.check(st));
       rows.forEach((row, i) => {
         if (checks[i] && !row.classList.contains("ok")) {
           row.classList.add("ok");

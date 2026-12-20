@@ -120,13 +120,21 @@ const Mic = {
     };
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: caps });
     const AC = window.AudioContext || window.webkitAudioContext;
+    const mode = String((STATE.settings && STATE.settings.audio_input_mode) || "16khz_mono").toLowerCase();
+    const target = mode === "hardware_default" ? 0
+      : mode === "model_default" ? ((String(STATE.settings.llm_model || "").toLowerCase().includes("haru")) ? 24000 : 16000)
+      : 16000;
     let ctx;
-    try { ctx = new AC({ sampleRate: 16000 }); }
+    try { ctx = target ? new AC({ sampleRate: target }) : new AC(); }
     catch (e) { ctx = new AC(); }
     this.ctx = ctx;
     if (ctx.state === "suspended") await ctx.resume();
     this.rate = ctx.sampleRate;
-    if (typeof DSP !== "undefined") DSP.configure(16000);
+    this.targetRate = target || ctx.sampleRate;
+    if (typeof DSP !== "undefined") DSP.configure(this.targetRate);
+    if (typeof wsOpen === "function" && wsOpen()) {
+      wsSend({ type: "audio_cfg", sample_rate: this.targetRate });
+    }
     const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "text/javascript" }));
     await ctx.audioWorklet.addModule(url);
     URL.revokeObjectURL(url);
@@ -189,9 +197,10 @@ const Mic = {
     return Math.sqrt(s / (buf.length || 1));
   },
 
-  to16k(buf) {
-    if (this.rate === 16000) return buf.slice(0);
-    const ratio = this.rate / 16000;
+  toTarget(buf) {
+    const target = this.targetRate || 16000;
+    if (this.rate === target) return buf.slice(0);
+    const ratio = this.rate / target;
     const outLen = Math.max(1, Math.floor(buf.length / ratio));
     const out = new Float32Array(outLen);
     for (let i = 0; i < outLen; i++) {
@@ -218,8 +227,9 @@ const Mic = {
   },
 
   evaluate(block) {
-    const down = this.to16k(block);
+    const down = this.toTarget(block);
     const th = micThresholds();
+    const rawLevel = this.rms(down);
     const dspOpts = {
       enabled: STATE.settings.dsp_enabled === true,
       hpf: STATE.settings.dsp_hpf !== false,
@@ -230,7 +240,10 @@ const Mic = {
       ? DSP.process(down, th.open, th.close, !this.speech, dspOpts)
       : down;
     const level = this.rms(cleaned);
-    VIZ.blocks.push(Math.min(1, level / METER_MAX_RMS));
+    const cutByDsp = dspOpts.enabled && rawLevel > 0.001 && level < rawLevel * 0.45;
+    const passed = !cutByDsp && (this.speech ? level >= th.close : level >= th.open);
+    const visLevel = Math.min(1, (passed ? level : Math.max(level, rawLevel * 0.85)) / METER_MAX_RMS);
+    VIZ.blocks.push({ level: visLevel, passed });
     if (VIZ.blocks.length > VIZ.max) VIZ.blocks.shift();
     updateMicMeterUI(level);
     const ms = Math.round(0.064 * 1000);
@@ -622,12 +635,23 @@ const Speaker = {
     ctx.fill();
   },
 
+  redrawVisible() {
+    for (const entry of this.entries.values()) {
+      if (entry && entry.wrap && !entry.wrap.classList.contains("hidden")) {
+        this.drawEntry(entry);
+      }
+    }
+  },
+
   tick() {
     if (this.activeEntry && this.playing && !this.activeEntry.dragging) {
       this.drawEntry(this.activeEntry);
     }
   },
 };
+window.addEventListener("resize", () => {
+  if (typeof Speaker !== "undefined" && Speaker.redrawVisible) Speaker.redrawVisible();
+});
 
 function interruptAI() {
   Speaker.stopAll();
@@ -657,10 +681,14 @@ function drawViz() {
 
 function micLevels() {
   const n = 56;
-  const out = new Array(n).fill(0);
+  const out = new Array(n);
   const src = VIZ.blocks;
   const off = Math.max(0, src.length - n);
-  for (let i = 0; i < n; i++) out[i] = src[off + i] || 0;
+  for (let i = 0; i < n; i++) {
+    const item = src[off + i];
+    if (item && typeof item === "object") out[i] = item;
+    else out[i] = { level: Number(item) || 0, passed: Number(item) > 0 };
+  }
   return out;
 }
 
@@ -673,18 +701,22 @@ function drawBars(c, levels, active) {
   const bw = (w - gap * (n - 1)) / n;
   const mid = h / 2;
   let live = 0;
-  for (const v of levels) live += v;
+  for (const item of levels) live += (item && typeof item === "object" ? item.level : item) || 0;
   const idle = live === 0;
   for (let i = 0; i < n; i++) {
-    const v = levels[i];
+    const item = levels[i];
+    const v = item && typeof item === "object" ? item.level : (Number(item) || 0);
+    const passed = item && typeof item === "object" ? !!item.passed : v > 0;
     const a = idle
       ? (active ? 0.22 + 0.1 * Math.sin(Date.now() / 600 + i * 0.45) : 0.08)
-      : Math.min(1, 0.3 + v * 1.4);
+      : (passed ? Math.min(1, 0.45 + v * 1.1) : Math.min(0.62, 0.28 + v * 0.65));
     const bh = idle
       ? (active ? 3 : 2) * (window.devicePixelRatio || 1)
       : Math.max(2 * (window.devicePixelRatio || 1), v * h * 0.86);
     const x = i * (bw + gap);
-    ctx.fillStyle = "rgba(255,255,255," + a + ")";
+    ctx.fillStyle = idle || passed
+      ? "rgba(255,255,255," + a + ")"
+      : "rgba(130,130,140," + a + ")";
     const rr = Math.min(bw / 2, 3);
     ctx.beginPath();
     const y = mid - bh / 2;

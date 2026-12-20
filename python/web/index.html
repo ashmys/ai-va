@@ -12,6 +12,7 @@
 <script defer src="/static/js/voice.js"></script>
 <script defer src="/static/js/chat.js"></script>
 <script defer src="/static/js/setup.js"></script>
+<script defer src="/static/js/model_picker.js"></script>
 <script defer src="/static/js/settings.js"></script>
 <script defer src="/static/js/main.js"></script>
 </head>
@@ -81,8 +82,22 @@
         <span class="stt-dot"></span>
         <span id="sttText">Listening...</span>
       </div>
+      <div id="modelPopover" class="model-pop hidden" role="dialog" aria-label="Change model">
+        <label>LLM / A2A
+          <select id="mpLlm"></select>
+        </label>
+        <label>STT
+          <select id="mpStt"></select>
+        </label>
+        <label>TTS
+          <select id="mpTts"></select>
+        </label>
+      </div>
       <form id="composer" autocomplete="off">
         <textarea id="input" rows="1" placeholder="Type, or click the bar above to talk..."></textarea>
+        <button type="button" id="modelBtn" class="btn ghost model-btn" title="Change model" aria-label="Change model" aria-expanded="false">
+          <span id="modelBtnLabel">Model</span>
+        </button>
         <button type="submit" id="send" class="rb" title="Send" aria-label="Send">
           <svg class="ico-send" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></svg>
           <svg class="ico-stop" viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
@@ -179,6 +194,13 @@
             <label><input type="checkbox" id="sGain"> auto gain</label>
           </div>
         </div>
+        <label>Audio input format <span class="mini">default: 16 kHz Mono</span>
+          <select id="sAudioInputMode">
+            <option value="16khz_mono">16 kHz Mono (default)</option>
+            <option value="model_default">Model default</option>
+            <option value="hardware_default">Hardware default</option>
+          </select>
+        </label>
         <label>When sending input while AI is speaking
           <select id="sWaitAiVoice">
             <option value="wait">wait for AI voice to finish before sending (default)</option>
@@ -245,24 +267,66 @@
           <input id="sApiKey" type="password" placeholder="Bearer token (optional)">
         </label>
         <div class="mini">llama.cpp runs single-slot optimized: --parallel 1, --flash-attn on, --context-shift, --cache-type-k q8_0, --cache-type-v q8_0</div>
+        <label>Extra model directories <span class="mini">one path per line (scans subfolders recursively)</span>
+          <textarea id="sModelDirs" rows="2" placeholder="D:\Models&#10;/mnt/models"></textarea>
+        </label>
+        <div class="row actions">
+          <button type="button" id="sRescanModels" class="btn ghost">Rescan models</button>
+        </div>
+        <div class="dsp-box">
+          <div class="mini">Model-specific settings (<span id="sMsKey">global default</span>)</div>
+          <div class="ms-grid">
+            <label>Temp <input id="sMsTemp" data-ms="temperature" type="number" step="0.05" min="0" max="2" placeholder="0.4"></label>
+            <label>Top-K <input id="sMsTopK" data-ms="top_k" type="number" step="1" min="0" max="200" placeholder="50"></label>
+            <label>Repeat <input id="sMsRep" data-ms="repeat_penalty" type="number" step="0.05" min="0.5" max="2.5" placeholder="1.1"></label>
+            <label>Max tok <input id="sMsMaxTok" data-ms="max_tokens" type="number" step="16" min="16" max="8192" placeholder="auto"></label>
+            <label>Ctx <input id="sMsCtx" data-ms="ctx" type="number" step="512" min="512" max="131072" placeholder="global"></label>
+            <label>NGL <input id="sMsNgl" data-ms="ngl" type="number" step="1" min="0" max="999" placeholder="global"></label>
+          </div>
+          <label>Audio input override
+            <select id="sMsAudioMode">
+              <option value="">use global</option>
+              <option value="16khz_mono">16 kHz Mono</option>
+              <option value="model_default">Model default</option>
+              <option value="hardware_default">Hardware default</option>
+            </select>
+          </label>
+          <div class="row actions">
+            <button type="button" id="sMsSave" class="btn ghost">Save model settings</button>
+          </div>
+        </div>
         <div id="sMetrics" class="metrics"></div>
       </section>
 
       <section class="tab-pane" data-pane="engines" role="tabpanel">
-        <label>ASR engine <span class="mini">mix LFM3-Omni or Qwen3-ASR</span>
+        <label>LLM / Omni / Audio-to-Audio model
+          <select id="sLlmModel"></select>
+        </label>
+        <label>ASR engine <span class="mini">mix LFM3-Omni, Qwen3-ASR, or Haru-4B A2A</span>
           <select id="sAsrEngine">
             <option value="lfm3">LFM3-Omni-2B (built-in)</option>
-            <option value="qwen3_asr">Qwen3-ASR-1.7B-Q4_K_M-GGUF (external URL)</option>
+            <option value="qwen3_asr">Qwen3-ASR GGUF (local or URL)</option>
+            <option value="haru_a2a">Haru-4B direct audio-to-audio (llama.cpp)</option>
           </select>
         </label>
-        <label>Qwen3-ASR server URL <span class="mini">only when ASR = Qwen3-ASR</span>
+        <label>STT model file <span class="mini">e.g. Qwen3-ASR-0.6B-Q8_0.gguf</span>
+          <select id="sAsrModel"></select>
+        </label>
+        <label>Qwen3-ASR server URL <span class="mini">optional (empty = local llama-server)</span>
           <input id="sAsrUrl" type="text" placeholder="http://127.0.0.1:8818">
         </label>
-        <label>TTS engine <span class="mini">mix LFM3-Omni or Kokoro</span>
+        <label>TTS engine <span class="mini">LFM3, Chotu (English), or Kokoro</span>
           <select id="sTtsEngine">
             <option value="lfm3">LFM3-Omni-2B /tts (built-in)</option>
+            <option value="chotu">Chotu-TTS v0.3 GGUF (English, fast)</option>
             <option value="kokoro">Kokoro /v1/audio/speech</option>
           </select>
+        </label>
+        <label>TTS model file <span class="mini">e.g. Chotu-TTS-v0.3-Q4_K_M.gguf</span>
+          <select id="sTtsModel"></select>
+        </label>
+        <label>Chotu-TTS server URL <span class="mini">optional (empty = local llama-server)</span>
+          <input id="sChotuUrl" type="text" placeholder="http://127.0.0.1:8819">
         </label>
         <label>Kokoro server URL <span class="mini">only when TTS = Kokoro</span>
           <input id="sKokoroUrl" type="text" placeholder="http://127.0.0.1:8880">

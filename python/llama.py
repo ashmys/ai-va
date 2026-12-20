@@ -14,6 +14,7 @@ import urllib.request
 from pathlib import Path
 
 import config
+import models
 
 MIN_BUILD = 11960
 WIN = sys.platform == "win32"
@@ -114,23 +115,29 @@ def _is_llama_pid(pid):
             return False
 
 
-def _cleanup_stale_pid():
+def _pid_file(role="llm"):
+    return config.USER / ("llama-%s.pid" % role)
+
+
+def _cleanup_stale_pid(pid_file=None):
+    pf = pid_file or PID_FILE
     try:
-        if not PID_FILE.is_file():
+        if not pf.is_file():
             return
-        pid = int(PID_FILE.read_text().strip())
+        pid = int(pf.read_text().strip())
     except Exception:
-        _clear_pid()
+        _clear_pid(pf)
         return
     if _is_llama_pid(pid):
         _kill_pid(pid)
-    _clear_pid()
+    _clear_pid(pf)
 
 
-def _write_pid(pid):
+def _write_pid(pid, pid_file=None):
+    pf = pid_file or PID_FILE
     try:
         config.USER.mkdir(parents=True, exist_ok=True)
-        PID_FILE.write_text(str(pid))
+        pf.write_text(str(pid))
     except Exception:
         pass
 
@@ -198,11 +205,13 @@ def _attach_kill_on_close_job(pid):
         return False
 
 
-def _cleanup_project_llama_orphans(binary_path):
+def _cleanup_project_llama_orphans(binary_path, skip_pids=None):
     if not binary_path:
         return
     target = str(Path(binary_path).resolve()).lower()
     my_pid = os.getpid()
+    skip = set(skip_pids or ())
+    skip.add(my_pid)
     if WIN:
         try:
             ps = (
@@ -219,7 +228,7 @@ def _cleanup_project_llama_orphans(binary_path):
                 line = line.strip()
                 if line.isdigit():
                     pid = int(line)
-                    if pid != my_pid:
+                    if pid not in skip:
                         _kill_pid(pid)
         except Exception:
             pass
@@ -230,7 +239,7 @@ def _cleanup_project_llama_orphans(binary_path):
                 if not entry.name.isdigit():
                     continue
                 pid = int(entry.name)
-                if pid == my_pid:
+                if pid in skip:
                     continue
                 try:
                     exe = str((entry / "exe").resolve()).lower()
@@ -240,10 +249,11 @@ def _cleanup_project_llama_orphans(binary_path):
                     continue
 
 
-def _clear_pid():
+def _clear_pid(pid_file=None):
+    pf = pid_file or PID_FILE
     try:
-        if PID_FILE.exists():
-            PID_FILE.unlink()
+        if pf.exists():
+            pf.unlink()
     except Exception:
         pass
 
@@ -309,12 +319,20 @@ def flash_attn_args(path, kind):
     return [flag, "on"]
 
 
+def is_haru_model(path):
+    if not path:
+        return False
+    return "haru" in str(path).lower()
+
+
 def build_launch_args(binary, kind, model, mmproj, port, cfg):
     args = [str(binary)] + (["serve"] if kind == "serve" else [])
-    ngl = cfg.get("ngl")
+    ms = models.get_model_settings(cfg, model)
+    ngl = ms.get("ngl", cfg.get("ngl"))
+    ctx = ms.get("ctx", cfg.get("ctx"))
     ngl_flag = "--n-gpu-layers" if has_flag(binary, kind, "--n-gpu-layers") else "-ngl"
     args += ["-m", str(model), "--port", str(port),
-             "--host", "127.0.0.1", "--ctx-size", str(cfg.get("ctx")),
+             "--host", "127.0.0.1", "--ctx-size", str(ctx),
              ngl_flag, str(ngl)]
     if mmproj:
         args += ["-mm", str(mmproj)]
@@ -335,56 +353,47 @@ def build_launch_args(binary, kind, model, mmproj, port, cfg):
 
 
 def find_model(cfg):
-    want = cfg.get("model")
-    if want and Path(want).is_file():
-        return Path(want)
-    files = sorted(config.MODELS_DIR.glob("*.gguf")) if config.MODELS_DIR.is_dir() else []
-    files = [f for f in files if not f.name.startswith("mmproj")]
-    if not files:
-        return None
-    for f in files:
-        if "LFM3-Omni-2B" in f.name and "Q4_K_M" in f.name:
-            return f
-    for f in files:
-        if "LFM3-Omni" in f.name:
-            return f
-    return files[0]
+    return models.resolve_role_model(cfg, "llm")
 
 
 def find_mmproj(cfg, model):
-    want = cfg.get("mmproj")
-    if want and Path(want).is_file():
-        return Path(want)
     if not model:
         return None
-    files = sorted(model.parent.glob("mmproj*.gguf"))
-    if not files:
-        return None
-    for pick in ("Q8_0", "Q4_K_M", "F16", "BF16"):
-        for f in files:
-            if pick in f.name:
-                return f
-    return files[0]
+    ms = models.get_model_settings(cfg, model)
+    for want in (ms.get("mmproj"), cfg.get("mmproj")):
+        if want and Path(want).is_file() and models.mmproj_matches_model(want, model):
+            return Path(want)
+    scanned = models.scan_models(cfg)
+    mmprojs = [Path(m) for m in scanned.get("mmprojs", [])]
+    return models._pick_mmproj(Path(model), mmprojs)
 
 
 class Server:
-    def __init__(self, cfg):
+    def __init__(self, cfg, role="llm"):
         self.cfg = cfg
+        self.role = role
         self.proc = None
         self.lock = threading.Lock()
         self.last_error = ""
         self.props = None
         self._tail = []
-        self.port = int(self.cfg.get("llama_port"))
+        port_key = "asr_port" if role == "asr" else "llama_port"
+        default_port = 8818 if role == "asr" else 8817
+        self.port = int(self.cfg.get(port_key) or default_port)
+        self.pid_file = _pid_file(role)
 
     @property
     def base(self):
         return "http://127.0.0.1:%d" % int(self.port)
 
     def external(self):
+        if self.role == "asr":
+            return bool(str(self.cfg.get("asr_url") or "").strip())
         return bool(str(self.cfg.get("base_url") or "").strip())
 
     def url(self):
+        if self.role == "asr":
+            return str(self.cfg.get("asr_url") or "").strip().rstrip("/") if self.external() else self.base
         return str(self.cfg.get("base_url") or "").strip().rstrip("/") if self.external() else self.base
 
     def status(self):
@@ -416,8 +425,13 @@ class Server:
                 return
             self.last_error = ""
             self.props = None
-            _cleanup_stale_pid()
-            wanted_port = int(self.cfg.get("llama_port"))
+            _cleanup_stale_pid(self.pid_file)
+            if self.role == "asr":
+                if str(self.cfg.get("asr_engine") or "").lower() != "qwen3_asr":
+                    return
+                wanted_port = int(self.cfg.get("asr_port") or 8818)
+            else:
+                wanted_port = int(self.cfg.get("llama_port") or 8817)
             if _port_open(wanted_port):
                 self.port = _find_free_port()
             else:
@@ -426,7 +440,9 @@ class Server:
             if not binary:
                 self.last_error = "llama-server not found - open the app and run the setup steps"
                 return
-            _cleanup_project_llama_orphans(binary)
+            if self.role == "llm":
+                skip = {ASR_SRV.proc.pid} if (ASR_SRV and ASR_SRV.proc and ASR_SRV.proc.poll() is None) else set()
+                _cleanup_project_llama_orphans(binary, skip_pids=skip)
             if _port_open(wanted_port):
                 self.port = _find_free_port()
             else:
@@ -438,11 +454,21 @@ class Server:
                     "Install a newer build from inside the app." % (build, MIN_BUILD)
                 )
                 return
-            model = find_model(self.cfg)
-            if not model:
-                self.last_error = "no chat model found - download LFM3-Omni-2B (Q4_K_M) from the app"
-                return
-            mmproj = find_mmproj(self.cfg, model)
+            if self.role == "asr":
+                model = models.resolve_role_model(self.cfg, "stt")
+                if not model:
+                    self.last_error = "no STT model found (expected Qwen3-ASR-0.6B-Q8_0.gguf)"
+                    return
+                mmproj = find_mmproj(self.cfg, model)
+                if not mmproj:
+                    self.last_error = "missing matching mmproj for %s" % model.name
+                    return
+            else:
+                model = find_model(self.cfg)
+                if not model:
+                    self.last_error = "no chat model found - download Qwen3-0.6B or LFM3-Omni-2B from the app"
+                    return
+                mmproj = find_mmproj(self.cfg, model)
             args = build_launch_args(binary, kind, model, mmproj, self.port, self.cfg)
             try:
                 popen_kw = {
@@ -456,7 +482,7 @@ class Server:
                 else:
                     popen_kw["start_new_session"] = True
                 self.proc = subprocess.Popen(args, **popen_kw)
-                _write_pid(self.proc.pid)
+                _write_pid(self.proc.pid, self.pid_file)
                 _attach_kill_on_close_job(self.proc.pid)
             except Exception as e:
                 self.last_error = str(e)
@@ -467,12 +493,12 @@ class Server:
             while time.time() < deadline:
                 if self.proc.poll() is not None:
                     self.last_error = self._exit_hint()
-                    _clear_pid()
+                    _clear_pid(self.pid_file)
                     return
                 if self.status().get("up"):
                     if self.proc.poll() is not None:
                         self.last_error = self._exit_hint()
-                        _clear_pid()
+                        _clear_pid(self.pid_file)
                     return
                 time.sleep(0.5)
             self.last_error = "llama-server did not answer within 300s"
@@ -516,7 +542,7 @@ class Server:
                 except Exception:
                     _kill_pid(pid)
             self.proc = None
-            _clear_pid()
+            _clear_pid(self.pid_file)
 
     def proc_info(self):
         running = bool(self.proc and self.proc.poll() is None)
@@ -528,6 +554,22 @@ class Server:
             "url": self.url(),
             "error": self.last_error,
         }
+
+    def ensure_started(self, timeout=180):
+        if self.external():
+            return bool(self.status().get("up"))
+        if self.status().get("up"):
+            return True
+        if not (self.proc and self.proc.poll() is None):
+            threading.Thread(target=self.start, daemon=True).start()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.status().get("up"):
+                return True
+            if self.last_error and not (self.proc and self.proc.poll() is None):
+                return False
+            time.sleep(0.4)
+        return False
 
     def restart(self):
         self.stop()
@@ -545,16 +587,31 @@ class Server:
 
 
 SRV = None
+ASR_SRV = None
 
 
 def init(cfg):
-    global SRV
-    SRV = Server(cfg)
+    global SRV, ASR_SRV
+    SRV = Server(cfg, role="llm")
+    ASR_SRV = Server(cfg, role="asr")
     return SRV
 
 
 def get():
     return SRV
+
+
+def get_asr():
+    return ASR_SRV
+
+
+def stop_unused_asr(cfg):
+    if ASR_SRV is None:
+        return
+    engine = str(cfg.get("asr_engine") or "").lower()
+    ext_url = str(cfg.get("asr_url") or "").strip()
+    if engine != "qwen3_asr" or ext_url:
+        ASR_SRV.stop()
 
 
 def get_json(url, payload, timeout=180):

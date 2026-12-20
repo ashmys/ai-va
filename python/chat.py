@@ -115,6 +115,20 @@ def list_sessions(limit=60):
     return out
 
 
+def delete_session(sid):
+    name = _safe_name(sid)
+    if not name:
+        return False
+    p = config.CHAT_DIR / (name + ".jsonl")
+    try:
+        if p.is_file():
+            p.unlink()
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def delete_all():
     n = 0
     try:
@@ -163,6 +177,14 @@ class Store:
                         obj = _MSG_POOL.acquire()
                         obj["role"] = rec["role"]
                         obj["text"] = rec["text"]
+                        if rec.get("raw") is not None:
+                            obj["raw"] = rec["raw"]
+                        if rec.get("lang"):
+                            obj["lang"] = str(rec["lang"])
+                        if isinstance(rec.get("tps"), (int, float)):
+                            obj["tps"] = float(rec["tps"])
+                        if rec.get("partial"):
+                            obj["partial"] = True
                         yield obj
         except Exception:
             return
@@ -191,18 +213,34 @@ class Store:
         except Exception:
             self._release_items()
 
-    def add(self, role, text, persist=True):
+    def add(self, role, text, persist=True, raw=None, lang=None, tps=None, partial=False):
         with self.lock:
             obj = _MSG_POOL.acquire()
             obj["role"] = role
             obj["text"] = text
+            if raw is not None and raw != text:
+                obj["raw"] = raw
+            if lang:
+                obj["lang"] = str(lang)
+            if isinstance(tps, (int, float)) and tps > 0:
+                obj["tps"] = round(float(tps), 1)
+            if partial:
+                obj["partial"] = True
             self.items.append(obj)
             if not persist or not config.CFG.get("save_chat"):
                 return
             try:
+                rec = {"t": int(time.time()), "role": role, "text": text}
+                if raw is not None and raw != text:
+                    rec["raw"] = raw
+                if obj.get("lang"):
+                    rec["lang"] = obj["lang"]
+                if obj.get("tps"):
+                    rec["tps"] = obj["tps"]
+                if obj.get("partial"):
+                    rec["partial"] = True
                 with self.path.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps({"t": int(time.time()), "role": role,
-                                        "text": text}, ensure_ascii=False) + "\n")
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     f.flush()
             except Exception:
                 pass
@@ -217,8 +255,16 @@ class Store:
             try:
                 with self.path.open("w", encoding="utf-8") as f:
                     for it in self.items:
-                        f.write(json.dumps({"t": int(time.time()), "role": it["role"],
-                                            "text": it["text"]}, ensure_ascii=False) + "\n")
+                        rec = {"t": int(time.time()), "role": it["role"], "text": it["text"]}
+                        if it.get("raw") is not None and it.get("raw") != it["text"]:
+                            rec["raw"] = it["raw"]
+                        if it.get("lang"):
+                            rec["lang"] = it["lang"]
+                        if it.get("tps"):
+                            rec["tps"] = it["tps"]
+                        if it.get("partial"):
+                            rec["partial"] = True
+                        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     f.flush()
             except Exception:
                 pass
@@ -234,7 +280,10 @@ class Store:
             lines = []
             now = int(time.time())
             for it in self.items:
-                lines.append(json.dumps({"t": now, "role": it["role"], "text": it["text"]}, ensure_ascii=False))
+                rec = {"t": now, "role": it["role"], "text": it["text"]}
+                if it.get("raw") is not None and it.get("raw") != it["text"]:
+                    rec["raw"] = it["raw"]
+                lines.append(json.dumps(rec, ensure_ascii=False))
             return ("\n".join(lines) + "\n") if lines else ""
 
     def save_raw(self, raw_text, persist=True):
@@ -263,6 +312,14 @@ class Store:
             obj = _MSG_POOL.acquire()
             obj["role"] = role
             obj["text"] = text
+            if rec.get("raw") is not None and rec.get("raw") != text:
+                obj["raw"] = rec["raw"]
+            if rec.get("lang"):
+                obj["lang"] = str(rec["lang"])
+            if isinstance(rec.get("tps"), (int, float)) and rec["tps"] > 0:
+                obj["tps"] = round(float(rec["tps"]), 1)
+            if rec.get("partial"):
+                obj["partial"] = True
             parsed.append(obj)
             out_lines.append(json.dumps(rec, ensure_ascii=False))
         with self.lock:

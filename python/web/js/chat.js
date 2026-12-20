@@ -18,19 +18,41 @@ const SessionRowPool = {
     if (this.free.length) return this.free.pop();
     const row = document.createElement("div");
     row.className = "ses";
+    const main = document.createElement("div");
+    main.className = "ses-main";
     const pr = document.createElement("div");
     pr.className = "p";
     const mt = document.createElement("div");
     mt.className = "m";
-    row.appendChild(pr);
-    row.appendChild(mt);
+    main.appendChild(pr);
+    main.appendChild(mt);
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "ses-del";
+    del.title = "Delete chat session";
+    del.setAttribute("aria-label", "Delete chat session");
+    del.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
+    del.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const sid = row.dataset.sid;
+      if (!sid) return;
+      if (!window.confirm("Delete this chat session and its saved file?")) return;
+      wsSend({ type: "delete_session", id: sid });
+    });
+    row.appendChild(main);
+    row.appendChild(del);
     row.addEventListener("click", () => {
       const sid = row.dataset.sid;
       if (!sid) return;
+      pendingQueue = [];
+      setSttBar("");
       if (STATE.speaking || STATE.thinking) interruptAI();
+      STATE.thinking = false;
+      STATE.speaking = false;
       updateTempChatUI(false);
       closeJsonlEditor();
       wsSend({ type: "open_session", id: sid });
+      refreshStatus();
       if (window.innerWidth <= 900) setSidebarOpen(false);
     });
     return row;
@@ -91,9 +113,13 @@ function closeJsonlEditor() {
   jsonlOpen = false;
   jsonlOriginal = "";
   const panel = $("jsonlPanel");
+  const thread = $("thread");
+  const dock = $("dock");
   const btn = $("jsonlBtn");
   const ed = $("jsonlEditor");
   if (panel) panel.classList.add("hidden");
+  if (thread) thread.classList.remove("hidden");
+  if (dock) dock.classList.remove("hidden");
   if (btn) {
     btn.classList.remove("on");
     btn.setAttribute("aria-pressed", "false");
@@ -113,6 +139,10 @@ function toggleJsonlEditor() {
     const btn = $("jsonlBtn");
     const status = $("jsonlStatus");
     if (panel) panel.classList.remove("hidden");
+    const thread = $("thread");
+    const dock = $("dock");
+    if (thread) thread.classList.add("hidden");
+    if (dock) dock.classList.add("hidden");
     if (btn) {
       btn.classList.add("on");
       btn.setAttribute("aria-pressed", "true");
@@ -255,12 +285,30 @@ function handleMsg(m) {
     renderHistory(m.history || []);
   } else if (t === "history_begin") {
     if (typeof m.temp === "boolean") updateTempChatUI(m.temp);
+    pendingQueue = [];
+    setSttBar("");
+    STATE.thinking = false;
+    STATE.speaking = false;
     resetThreadDom();
+    refreshStatus();
   } else if (t === "history_chunk") {
     const items = m.items || [];
-    for (const it of items) addBubble(it.role === "user" ? "user" : "assistant", it.text || "");
+    for (const it of items) {
+      const b = addBubble(it.role === "user" ? "user" : "assistant", it.text || "");
+      if (it.partial) b.classList.add("cut");
+      const tags = [];
+      if (it.lang) {
+        b.dataset.lang = it.lang;
+        tags.push(LANG_NAMES[it.lang] || String(it.lang).toUpperCase());
+      }
+      if (typeof it.tps === "number" && it.tps > 0) {
+        tags.push(it.tps.toFixed(1) + " tok/s");
+      }
+      if (tags.length) addMetaTags(b, tags);
+    }
   } else if (t === "history_end") {
     scrollBottom();
+    if (typeof Speaker !== "undefined" && Speaker.redrawVisible) Speaker.redrawVisible();
   } else if (t === "session_raw") {
     const ed = $("jsonlEditor");
     const status = $("jsonlStatus");
@@ -324,6 +372,11 @@ function handleMsg(m) {
   } else if (t === "done") {
     if (streamEl) {
       streamEl.classList.remove("thinking");
+      if (typeof m.text === "string" && m.text.length) {
+        const tEl = streamEl.querySelector(".msg-text");
+        if (tEl) tEl.textContent = m.text;
+        else streamEl.textContent = m.text;
+      }
       if (m.partial) streamEl.classList.add("cut");
       const tags = [];
       if (m.lang) { streamEl.dataset.lang = m.lang; tags.push(LANG_NAMES[m.lang] || m.lang.toUpperCase()); }
@@ -333,13 +386,40 @@ function handleMsg(m) {
     streamEl = null;
     STATE.thinking = false;
     refreshStatus();
+  } else if (t === "tts_state") {
+    const tid = m.turn_id !== undefined && m.turn_id !== null ? String(m.turn_id) : null;
+    const target = (tid && turnBubbles.has(tid)) ? turnBubbles.get(tid) : lastPlayBubble;
+    if (target) {
+      let badge = target.querySelector(".tts-proc");
+      if (m.state === "generating") {
+        if (!badge) {
+          badge = document.createElement("div");
+          badge.className = "tts-proc mini";
+          badge.textContent = "Processing audio for TTS...";
+          const meta = target.querySelector(".msg-meta");
+          if (meta) target.insertBefore(badge, meta);
+          else target.appendChild(badge);
+        }
+        scrollBottom();
+      } else if (badge) {
+        badge.remove();
+      }
+    }
   } else if (t === "audio") {
+    document.querySelectorAll(".tts-proc").forEach((el) => el.remove());
     let target = null;
     let key = null;
-    if (m.turn_id !== undefined && turnBubbles.has(String(m.turn_id))) {
-      target = turnBubbles.get(String(m.turn_id));
-      key = "t" + String(m.turn_id);
-    } else if (lastPlayBubble) {
+    if (m.turn_id !== undefined && m.turn_id !== null) {
+      const tid = String(m.turn_id);
+      if (turnBubbles.has(tid)) {
+        target = turnBubbles.get(tid);
+        key = "t" + tid;
+      } else if (lastPlayBubble && lastPlayKey === tid) {
+        target = lastPlayBubble;
+        key = tid;
+      }
+    }
+    if (!target && lastPlayBubble) {
       target = lastPlayBubble;
       key = lastPlayKey || ("b" + target.dataset.idx);
     }
@@ -374,9 +454,11 @@ function renderSessions(sessions, current, save) {
     const row = SessionRowPool.acquire();
     row.dataset.sid = s.id || "";
     row.className = "ses" + (s.id === current && !tempChatActive ? " cur" : "");
-    row.children[0].textContent = s.preview || "(empty)";
+    const pEl = row.querySelector(".p");
+    const mEl = row.querySelector(".m");
+    if (pEl) pEl.textContent = s.preview || "(empty)";
     const d = new Date((s.time || 0) * 1000);
-    row.children[1].textContent = d.toLocaleDateString() + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    if (mEl) mEl.textContent = d.toLocaleDateString() + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
       + " · " + (s.count || 0) + " messages";
     list.appendChild(row);
   }
@@ -391,6 +473,7 @@ function setSidebarOpen(open) {
     toggle.title = open ? "Close chat history" : "Open chat history";
   }
   if (open) wsSend({ type: "sessions" });
+  setTimeout(() => { if (typeof Speaker !== "undefined" && Speaker.redrawVisible) Speaker.redrawVisible(); }, 190);
 }
 
 function bindSidebar() {
@@ -518,7 +601,7 @@ function attachBubbleActions(bubble, role) {
           Speaker.playEntry(existing, 0);
           return;
         }
-        wsSend({ type: "tts_play", text: val, lang: bubble.dataset.lang || "", index: parseInt(bubble.dataset.idx, 10) });
+        wsSend({ type: "tts_play", text: val, lang: bubble.dataset.lang || "", key: lastPlayKey, index: parseInt(bubble.dataset.idx, 10) });
         toast("playing audio...");
       }
     );

@@ -1,9 +1,11 @@
 import ctypes
+import importlib
 import os
 import platform
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import threading
 import urllib.request
@@ -11,6 +13,8 @@ import zipfile
 
 import config
 import llama
+import kokoro
+import models
 
 HF_BASE = "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/main/"
 MS_BASE = "https://modelscope.cn/models/LiquidAI/LFM3-Omni-2B-GGUF/resolve/master/"
@@ -219,6 +223,13 @@ def checks():
     ginfo["llama_backend"] = backend
     ginfo["ngl"] = int(cfg.get("ngl") or 0)
     ginfo["mismatch"] = gpu_mismatch
+    scanned = models.scan_models(cfg)
+    stt_model = models.resolve_role_model(cfg, "stt")
+    tts_model = models.resolve_role_model(cfg, "tts")
+    stt_mmproj = llama.find_mmproj(cfg, stt_model) if stt_model else None
+    mmproj_required = bool(model) and models.model_needs_mmproj(model) and not external
+    model_ok = bool(model) or external
+    mmproj_ok = (bool(mmproj) or not mmproj_required) or external
     return {
         "python": {"ok": True, "version": platform.python_version()},
         "llamacpp": {
@@ -231,19 +242,47 @@ def checks():
             "backend": backend,
         },
         "model": {
-            "ok": bool(model) or external,
+            "ok": model_ok,
             "path": str(model) if model else ("external server" if external else ""),
+            "name": model.name if model else "",
             "size": model.stat().st_size if model else 0,
+            "needs_mmproj": mmproj_required,
         },
         "mmproj": {
-            "ok": bool(mmproj) or external,
+            "ok": mmproj_ok,
+            "required": mmproj_required,
             "path": str(mmproj) if mmproj else ("external server" if external else ""),
+            "name": mmproj.name if mmproj else "",
         },
+        "stt": {
+            "ok": bool(stt_model) or (bool(model) and not models.model_needs_mmproj(model)) or external,
+            "found": bool(stt_model),
+            "path": str(stt_model) if stt_model else "",
+            "name": stt_model.name if stt_model else "",
+            "mmproj": str(stt_mmproj) if stt_mmproj else "",
+            "engine": str(cfg.get("asr_engine") or "lfm3"),
+        },
+        "tts": {
+            "ok": bool(tts_model) or bool(model) or external,
+            "found": bool(tts_model),
+            "path": str(tts_model) if tts_model else "",
+            "name": tts_model.name if tts_model else "",
+            "engine": str(cfg.get("tts_engine") or "lfm3"),
+            "runtime_ok": kokoro.runtime_available() if str(cfg.get("tts_engine") or "").lower() == "kokoro" else True,
+            "runtime_needed": bool(
+                str(cfg.get("tts_engine") or "").lower() == "kokoro"
+                and kokoro.find_kokoro_files(cfg)[0]
+                and not kokoro.runtime_available()
+            ),
+            "install_cmd": '"%s" -m pip install kokoro-onnx' % sys.executable,
+            "global_cmd": "pip install kokoro-onnx",
+        },
+        "installed_count": len(scanned.get("items", [])),
         "server": {"up": up, "url": srv.url() if srv else "", "error": srv.last_error if srv else ""},
         "gpu": ginfo,
         "ram": ram_info(),
         "subprocess": srv.proc_info() if srv else {"running": False, "pid": None, "port": int(cfg.get("llama_port")), "external": external, "url": "", "error": ""},
-        "ready": bool(llama_ok and model and mmproj and up),
+        "ready": bool(llama_ok and model_ok and mmproj_ok and up),
     }
 
 
@@ -357,13 +396,15 @@ def fetch_hf_or_mirror(urls, dest, on_progress):
 
 def install_model(name):
     log = lambda msg: _emit(name, msg)
-    config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    target_dir = config.MODELS_DIR / "omni" / "lfm3-omni-2b"
+    target_dir.mkdir(parents=True, exist_ok=True)
     total = len(MODEL_FILES)
     for i, (fname, size) in enumerate(MODEL_FILES.items()):
-        dest = config.MODELS_DIR / fname
-        if dest.exists() and dest.stat().st_size >= size * 0.999:
-            log("already present: " + fname)
+        existing = [p for p in config.MODELS_DIR.rglob(fname) if p.is_file() and p.stat().st_size >= size * 0.999]
+        if existing:
+            log("already present: " + str(existing[0]))
             continue
+        dest = target_dir / fname
         log("downloading " + fname)
         urls = [HF_BASE + fname, MS_BASE + fname]
         base = i * 100 / total
@@ -411,6 +452,40 @@ def start_model_install():
     return start_job("model", install_model)
 
 
+def install_kokoro(name):
+    log = lambda msg: _emit(name, msg)
+    log("installing kokoro-onnx with " + sys.executable)
+    _emit_pct(name, 10)
+    cmd = [sys.executable, "-m", "pip", "install", "kokoro-onnx"]
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        creationflags=0x08000000 if platform.system() == "Windows" else 0,
+    )
+    pct = 15
+    for line in iter(proc.stdout.readline, ""):
+        s = line.strip()
+        if s:
+            log(s)
+            pct = min(95, pct + 5)
+            _emit_pct(name, pct)
+    code = proc.wait()
+    if code != 0:
+        raise RuntimeError("pip install kokoro-onnx exited with code %d" % code)
+    importlib.invalidate_caches()
+    if not kokoro.runtime_available():
+        raise RuntimeError(
+            "kokoro-onnx installed, but cannot be imported yet. "
+            "Try pasting in your terminal: " + ('"%s" -m pip install kokoro-onnx' % sys.executable)
+            + " (or globally: pip install kokoro-onnx), then restart the app."
+        )
+    _emit_pct(name, 100)
+    log("kokoro-onnx installed")
+
+
+def start_kokoro_install():
+    return start_job("kokoro", install_kokoro)
+
+
 def start_auto_install():
     return start_job("auto", install_auto)
 
@@ -420,5 +495,6 @@ def progress():
         return {
             "llamacpp": dict(JOBS.get("llamacpp", {})),
             "model": dict(JOBS.get("model", {})),
+            "kokoro": dict(JOBS.get("kokoro", {})),
             "auto": dict(JOBS.get("auto", {})),
         }
